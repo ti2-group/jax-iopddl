@@ -1,0 +1,47 @@
+cmake_minimum_required(VERSION 3.13)
+project(iopddl_solver LANGUAGES CXX)
+
+include(CTest)
+if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|AppleClang")
+  message(FATAL_ERROR "IOPDDL supports GNU g++ and Apple Clang")
+endif()
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+  message(FATAL_ERROR "IOPDDL requires a 64-bit platform")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+add_compile_options(-Ofast -ftree-vectorize -funroll-loops)
+add_compile_definitions(NDEBUG LONGDOUBLE_PROB LONGLONG_COST WCSPFORMATONLY Boost=OFF)
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  add_compile_options(-fopenmp -Wno-use-after-free -Wno-class-memaccess
+                      -Wno-psabi -Wno-volatile
+                      -Wno-deprecated-enum-enum-conversion
+                      -Wmaybe-uninitialized)
+  add_link_options(-fopenmp)
+elseif(APPLE)
+  find_path(LIBOMP_INCLUDE_DIR omp.h
+    HINTS /opt/homebrew/opt/libomp/include /usr/local/opt/libomp/include REQUIRED)
+  find_library(LIBOMP_LIBRARY omp
+    HINTS /opt/homebrew/opt/libomp/lib /usr/local/opt/libomp/lib
+    NO_DEFAULT_PATH REQUIRED)
+  include_directories(SYSTEM "${LIBOMP_INCLUDE_DIR}")
+  add_compile_options(-Xclang -fopenmp)
+  link_libraries("${LIBOMP_LIBRARY}")
+endif()
+
+add_subdirectory(toulbar)
+add_subdirectory(sysinfo)
+add_executable(iopddl main.cpp)
+target_link_libraries(iopddl PRIVATE tb2-archive sysinfo)
+target_include_directories(iopddl PRIVATE "toulbar/src")
+
+if(BUILD_TESTING)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME solver_protocol
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_solver_protocol.py"
+            "$<TARGET_FILE:iopddl>" "${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+  set_tests_properties(solver_protocol PROPERTIES TIMEOUT 30)
+endif()

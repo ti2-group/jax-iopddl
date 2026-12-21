@@ -1,0 +1,17 @@
+{
+  "problem": {
+    "name": "edge-memory-constraint",
+    "nodes": {
+      "intervals": [[0, 1], [0, 1]],
+      "costs": [[0, 1], [0, 1]],
+      "usages": [[0, 0], [0, 0]]
+    },
+    "edges": {
+      "nodes": [[0, 1]],
+      "costs": [[0, 0, 0, 0]],
+      "edge_intervals": [[0, 1]],
+      "edge_usages": [[100, 0, 0, 100]]
+    },
+    "usage_limit": 50
+  }
+}

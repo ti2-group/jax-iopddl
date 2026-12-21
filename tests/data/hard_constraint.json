@@ -1,0 +1,15 @@
+{
+  "problem": {
+    "name": "hard-constraint",
+    "nodes": {
+      "intervals": [[0, 1], [0, 1]],
+      "costs": [[0, 0], [0, 0]],
+      "usages": [[1, 1], [1, 1]]
+    },
+    "edges": {
+      "nodes": [[0, 1]],
+      "costs": [[1000000000000000000, 0, 0, 1000000000000000000]]
+    },
+    "usage_limit": 2
+  }
+}

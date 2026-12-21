@@ -1,0 +1,6 @@
+# Installed before profiling. Custom JAX/JAXLIB/plugin wheels are built and
+# installed separately because they contain the IOPDDL XLA integration.
+numpy>=2.0,<3
+packaging>=24
+setuptools>=75
+wheel>=0.44

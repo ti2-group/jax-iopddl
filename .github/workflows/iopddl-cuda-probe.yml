@@ -1,0 +1,82 @@
+name: IOPDDL CUDA wheel build probe
+
+on:
+  push:
+    branches: [ci/iopddl-cuda-probe]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CUDA_VERSION: 12.4.1
+      CUDA_COMPUTE_CAPABILITIES: '8.6'
+      BUILD_JOBS: '4'
+      BAZEL_STARTUP_OPTIONS: --host_jvm_args=-Xmx4096m
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Make space on the disposable hosted VM
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          nproc
+          free -h
+          df -h . /mnt
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h .
+      - name: Install build tools
+        run: |
+          python -m pip install -r requirements-tools.txt
+          curl --retry 3 -fsSL https://github.com/bazelbuild/bazel/releases/download/7.4.1/bazel-7.4.1-linux-x86_64 -o "$RUNNER_TEMP/bazel"
+          echo "c97f02133adce63f0c28678ac1f21d65fa8255c80429b588aeeba8a1fac6202b  $RUNNER_TEMP/bazel" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bazel"
+          echo "BAZEL_PATH=$RUNNER_TEMP/bazel" >> "$GITHUB_ENV"
+      - name: Build solver and all four wheels
+        timeout-minutes: 345
+        shell: bash
+        run: |
+          (
+            while true; do
+              date -u
+              df -h .
+              free -h
+              sleep 120
+            done
+          ) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          export PYTHON="$(command -v python)"
+          bash integrations/modern_jax/build_gpu.sh "$RUNNER_TEMP/build" 2>&1 | tee "$RUNNER_TEMP/build.log"
+      - name: Check wheel integrity and CPU import
+        run: |
+          cd "$RUNNER_TEMP/build/wheels-cuda"
+          ls -lh
+          for package in jax jaxlib jax_cuda12_plugin jax_cuda12_pjrt; do
+            python -m zipfile -t "$package"-*.whl
+          done
+          python -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/python" -m pip install ./*.whl
+          JAX_PLATFORMS=cpu "$RUNNER_TEMP/smoke/bin/python" -c 'import jax; print(jax.__version__, jax.devices())'
+      - name: Report final resource usage
+        if: always()
+        run: |
+          df -h .
+          free -h
+          du -sh "$HOME/.cache/bazel" "$RUNNER_TEMP/build" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iopddl-cuda12-probe
+          retention-days: 1
+          path: |
+            ${{ runner.temp }}/build.log
+            ${{ runner.temp }}/build/wheels-cuda/*.whl
+            ${{ runner.temp }}/build/iopddl-build/iopddl
