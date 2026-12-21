@@ -71,6 +71,11 @@ jobs:
           df -h .
           free -h
           du -sh "$HOME/.cache/bazel" "$RUNNER_TEMP/build" || true
+          echo "::notice::Free disk after build $(df -h --output=avail . | tail -1)"
+          if [[ -f "$RUNNER_TEMP/build.log" && "${{ job.status }}" == failure ]]; then
+            tail -80 "$RUNNER_TEMP/build.log" | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}' | head -c 8000 > "$RUNNER_TEMP/tail.txt" || true
+            echo "::error::$(cat "$RUNNER_TEMP/tail.txt")"
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
