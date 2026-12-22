@@ -1524,6 +1524,7 @@ def _cached_compilation(computation, name,
   # The formulation below is substantially faster if there are many devices.
   dev = np.vectorize(lambda i: da[i], otypes=[object])(np.arange(len(da)))
   compiler_options = dict(compiler_options_kvs)
+  iopddl_request = compiler_options.pop("iopddl_request", None)
 
   compile_options = create_compile_options(
       computation, tuple_args, allow_prop_to_inputs, allow_prop_to_outputs,
@@ -1532,6 +1533,10 @@ def _cached_compilation(computation, name,
   with dispatch.log_elapsed_time(
       "Finished XLA compilation of {fun_name} in {elapsed_time:.9f} sec",
       fun_name=name, event=dispatch.BACKEND_COMPILE_EVENT):
+    if iopddl_request is not None:
+      from jax_iopddl._compiler import compile_isolated
+      return compile_isolated(iopddl_request, backend, computation, da,
+                              compile_options, host_callbacks)
     xla_executable = compiler.compile_or_get_cached(
         backend, computation, dev, compile_options, host_callbacks,
         da, pgle_profiler)

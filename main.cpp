@@ -1001,6 +1001,14 @@ bool write_solution_file(const Greedy_Result &solution, const std::string &statu
     return true;
   }
 
+  // Writes are serialized by best_solution_mutex or run before worker startup.
+  static std::string incumbent_cost;
+  static double first_published = 0;
+  const auto current_cost = int128_to_string(solution.eval_result.cost);
+  if (current_cost != incumbent_cost) {
+    incumbent_cost = current_cost;
+    first_published = std::max(0.0, elapsed_seconds);
+  }
   const std::filesystem::path output_path(solution_output_path);
   const std::filesystem::path temporary_path =
       output_path.string() + ".tmp." + std::to_string(static_cast<long long>(getpid()));
@@ -1023,6 +1031,7 @@ bool write_solution_file(const Greedy_Result &solution, const std::string &statu
          << "  \"proven_optimal\": " << (proven_optimal ? "true" : "false") << ",\n"
          << "  \"elapsed_seconds\": " << std::fixed << std::setprecision(6)
          << std::max(0.0, elapsed_seconds) << ",\n"
+         << "  \"time_to_best_seconds\": " << first_published << ",\n"
          << "  \"seed\": " << solution_seed << ",\n"
          << "  \"num_forks\": " << solution_num_forks << ",\n"
          << "  \"usage_intervals\": " << std::max(solution_num_forks - 1, 7) << ",\n"
