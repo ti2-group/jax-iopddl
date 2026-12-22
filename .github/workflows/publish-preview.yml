@@ -1,0 +1,71 @@
+name: Publish tested CUDA bundles
+on:
+  push:
+    branches: [release/multicuda]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_SHA: bf8b8ddb495471898c5bad034db3c6b29a12aa10
+      RUN_ID: '51114155268'
+    steps:
+      - name: Confirm source and package each CUDA variant separately
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '.head_sha + ":" + .conclusion')" = "$SOURCE_SHA:success"
+          gh run download "$RUN_ID" --pattern 'wheel-*' --pattern 'solver' --dir artifacts
+          mkdir assets
+          for major in 12 13; do
+            dir="jax-iopddl-cuda${major}-cp312-linux-x86_64"
+            mkdir "$dir"
+            cp artifacts/wheel-jax/*.whl artifacts/wheel-cuda"$major"-*/*.whl "$dir/"
+            tar -C "$dir" -xzf artifacts/solver/solver.tar.gz iopddl
+            gh api "repos/$GH_REPO/contents/LICENSE.md?ref=$SOURCE_SHA" -H 'Accept: application/vnd.github.raw+json' > "$dir/LICENSE.md"
+            (
+              cd "$dir"
+              for pkg in jax jaxlib "jax_cuda${major}_pjrt" "jax_cuda${major}_plugin"; do
+                python -m zipfile -t "$pkg"-*.whl
+              done
+              echo "jax-cuda${major}-plugin[with-cuda]" > requirements.txt
+              if [[ "$major" == 12 ]]; then
+                echo 'nvidia-cudnn-cu12==9.8.*' >> requirements.txt
+              fi
+              sha256sum *.whl iopddl LICENSE.md requirements.txt > SHA256SUMS
+            )
+            tar -cf "assets/$dir.tar.gz" -I 'gzip -1' "$dir"
+          done
+          (cd assets && sha256sum *.tar.gz > SHA256SUMS)
+      - name: Publish preview
+        run: |
+          cat > notes.md <<'NOTES'
+          Choose one archive for Linux x86-64 and CPython 3.12. Each contains the solver and all four matching JAX wheels. The solver was built on Ubuntu 24.04 and requires libgomp and a compatible libstdc++.
+
+          | Bundle | NVIDIA targets |
+          |---|---|
+          | CUDA 12.4.1 | Tesla P100 (SM 60), V100 (SM 70), A100 (SM 80), RTX A6000 (SM 86) |
+          | CUDA 13.0.0 | A100 (SM 80), RTX A6000 (SM 86) |
+
+          CUDA 12 pins cuDNN 9.8 for Pascal and Volta. Use a compatible NVIDIA driver. These are build targets. CI checked the solver protocol and CPU import for each variant. Hardware-specific kernels and model requirements still apply.
+
+          Download one archive, extract it, and run inside the extracted folder
+
+          ```bash
+          sha256sum -c SHA256SUMS
+          python3.12 -m venv .venv
+          source .venv/bin/activate
+          python -m pip install ./*.whl -r requirements.txt
+          install -m755 iopddl "$VIRTUAL_ENV/bin/iopddl"
+          export XLA_AUTO_SHARDING_SOLVER=iopddl
+          export XLA_IOPDDL_SOLVER_PATH="$VIRTUAL_ENV/bin/iopddl"
+          python -c 'import jax; print(jax.devices("gpu"))'
+          ```
+
+          Enable auto-SPMD partitioning in the workload to invoke the solver. [Build and test run](https://github.com/ti2-group/jax-iopddl/actions/runs/51114155268)
+          NOTES
+          gh release create v0.1.0-rc.2 assets/* --target "$SOURCE_SHA" --prerelease \
+            --title "JAX IOPDDL preview 2 · CUDA 12 and 13 · Linux x86-64" --notes-file notes.md
