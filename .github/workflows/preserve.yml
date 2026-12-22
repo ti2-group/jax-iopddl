@@ -1,0 +1,60 @@
+name: Preserve verified CUDA 12 build
+on:
+  push:
+    branches: [release/preserve-cuda12]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_SHA: cfff4484338e94657b2cb24acc38a515ab53bc17
+    steps:
+      - name: Fetch and verify the exact five artifacts
+        run: |
+          set -euo pipefail
+          mkdir dist
+          while read -r id digest; do
+            curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/$GH_REPO/actions/artifacts/$id/zip" -o artifact.zip
+            echo "$digest  artifact.zip" | sha256sum -c -
+            unzip -nq artifact.zip -d dist
+          done <<'ARTIFACTS'
+          17557122442 0187143a970fe90cab2de76c17f342fb129eeb57b83884fda3a04c541b3e4161
+          17549518092 2b8bde35f44a70f620e475693c157b7ee3af69f64a7e37d5fa4687e9121759bd
+          17534620938 31d354bb2fcf9770ae55a3579ea33e9b67681ef0df109e10870f81e838462b45
+          17531105006 e61d939613dee151a942b31099555129100567e9b12e8f6b6c4646003948299c
+          17530880063 2a66ac495bbf882feae906ca31bfd0d1098d1940530e61538e70b764b9cc244c
+          ARTIFACTS
+          cd dist
+          for pkg in jax jaxlib jax_cuda12_plugin jax_cuda12_pjrt; do
+            python -m zipfile -t "$pkg"-*.whl
+          done
+          tar -tzf solver.tar.gz | grep -Fx iopddl
+          gh api "repos/$GH_REPO/contents/LICENSE.md?ref=$SOURCE_SHA" -H 'Accept: application/vnd.github.raw+json' > LICENSE.md
+          sha256sum *.whl solver.tar.gz LICENSE.md > SHA256SUMS
+      - name: Publish preview against the tested commit
+        run: |
+          cat > notes.md <<'NOTES'
+          Linux x86-64, CPython 3.12, CUDA 12.4.1, compute capability 8.6. The four patched wheels passed a combined CPU import test. The solver passed its protocol tests. GPU execution of these exact assets has not been validated. Use a fresh environment with a compatible NVIDIA driver. The solver was built on Ubuntu 24.04.
+
+          Download all assets into one directory and run
+
+          ```bash
+          sha256sum -c SHA256SUMS
+          python3.12 -m venv .venv
+          source .venv/bin/activate
+          python -m pip install ./*.whl 'jax-cuda12-plugin[with-cuda]'
+          tar -xzf solver.tar.gz -C "$VIRTUAL_ENV/bin"
+          export XLA_AUTO_SHARDING_SOLVER=iopddl
+          export XLA_IOPDDL_SOLVER_PATH="$VIRTUAL_ENV/bin/iopddl"
+          python -c 'import jax; print(jax.devices("gpu"))'
+          ```
+
+          [Build and test run](https://github.com/ti2-group/jax-iopddl/actions/runs/51018499917)
+          NOTES
+          gh release create v0.1.0-rc.1 dist/* --target "$SOURCE_SHA" --prerelease \
+            --title "JAX IOPDDL preview 1 · CUDA 12 · Linux x86-64" --notes-file notes.md
