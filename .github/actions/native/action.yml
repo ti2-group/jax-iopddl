@@ -1,6 +1,9 @@
 name: Compile a pinned JAX CUDA target
 description: Build a single wheel and transfer Bazel's disk cache if time runs short
 inputs:
+  cuda:
+    description: CUDA major version
+    required: true
   wheel:
     description: Native wheel package
     required: true
@@ -28,20 +31,33 @@ runs:
         chmod +x "$RUNNER_TEMP/bazel"
         bash integrations/modern_jax/prepare_sources.sh "$RUNNER_TEMP/build"
     - if: inputs.resume == 'true'
-      uses: actions/download-artifact@v5
+      uses: actions/download-artifact@v6
       with:
-        name: cache-${{ inputs.wheel }}
+        name: cache-cuda${{ inputs.cuda }}-${{ inputs.wheel }}
         path: ${{ runner.temp }}
+    - id: key
+      shell: bash
+      run: |
+        echo "prefix=bazel-v1-ubuntu24-x64-cp312-cuda${{ inputs.cuda }}-${{ inputs.wheel }}-" >> "$GITHUB_OUTPUT"
+        echo "revision=${{ hashFiles('integrations/modern_jax/versions.env', 'integrations/modern_jax/prepare_sources.sh', 'integrations/modern_jax/overlays/**', '.github/actions/native/build.sh', '.github/actions/native/action.yml') }}" >> "$GITHUB_OUTPUT"
+    - id: restore
+      if: inputs.resume != 'true'
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ runner.temp }}/cache
+        key: ${{ steps.key.outputs.prefix }}${{ steps.key.outputs.revision }}
+        restore-keys: ${{ steps.key.outputs.prefix }}
     - id: build
       shell: bash
       env:
+        CUDA_MAJOR: ${{ inputs.cuda }}
         WHEEL: ${{ inputs.wheel }}
         RESUME: ${{ inputs.resume }}
       run: bash "$GITHUB_ACTION_PATH/build.sh"
     - if: steps.build.outputs.resume == 'true'
       uses: actions/upload-artifact@v6
       with:
-        name: cache-${{ inputs.wheel }}
+        name: cache-cuda${{ inputs.cuda }}-${{ inputs.wheel }}
         path: ${{ runner.temp }}/cache.tar.zst
         if-no-files-found: error
         compression-level: 0
@@ -50,7 +66,12 @@ runs:
     - if: steps.build.outputs.resume != 'true'
       uses: actions/upload-artifact@v6
       with:
-        name: wheel-${{ inputs.wheel }}
+        name: wheel-cuda${{ inputs.cuda }}-${{ inputs.wheel }}
         path: ${{ runner.temp }}/wheel/*.whl
         if-no-files-found: error
-        retention-days: 1
+        retention-days: 7
+    - if: steps.build.outputs.resume != 'true' && steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ runner.temp }}/cache
+        key: ${{ steps.key.outputs.prefix }}${{ steps.key.outputs.revision }}

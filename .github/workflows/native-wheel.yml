@@ -2,6 +2,9 @@ name: Build one native wheel
 on:
   workflow_call:
     inputs:
+      cuda:
+        required: true
+        type: string
       wheel:
         required: true
         type: string
@@ -21,6 +24,7 @@ jobs:
         uses: ./.github/actions/native
         with:
           wheel: ${{ inputs.wheel }}
+          cuda: ${{ inputs.cuda }}
 
   resume:
     needs: build
@@ -34,4 +38,5 @@ jobs:
       - uses: ./.github/actions/native
         with:
           wheel: ${{ inputs.wheel }}
+          cuda: ${{ inputs.cuda }}
           resume: 'true'

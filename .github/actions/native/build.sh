@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
+case "$CUDA_MAJOR" in
+  12) toolkit=12.4.1; targets=sm_60,sm_70,sm_80,compute_86 ;;
+  13) toolkit=13.0.0; targets=sm_80,compute_86 ;;
+  *) exit 2 ;;
+esac
 case "$WHEEL" in
-  jaxlib|jax_cuda12_plugin|jax_cuda12_pjrt) ;;
+  jaxlib) ;;
+  plugin|pjrt) WHEEL="jax_cuda${CUDA_MAJOR}_${WHEEL}" ;;
   *) exit 2 ;;
 esac
 cd "$RUNNER_TEMP/build/jax"
 # Configure with the full list so even the jaxlib-only job gets CUDA flags.
 python build/build.py build --configure_only --bazel_path="$RUNNER_TEMP/bazel" \
-  --wheels=jaxlib,jax-cuda-plugin,jax-cuda-pjrt --cuda_version=12.4.1 \
-  --cuda_compute_capabilities=8.6 --local_xla_path="$RUNNER_TEMP/build/xla" \
+  --wheels=jaxlib,jax-cuda-plugin,jax-cuda-pjrt --cuda_version="$toolkit" \
+  --cuda_compute_capabilities="$targets" --local_xla_path="$RUNNER_TEMP/build/xla" \
   --bazel_options=--jobs=4
 limit=300m
 if [[ "$RESUME" == true ]]; then

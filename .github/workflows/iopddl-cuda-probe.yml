@@ -11,10 +11,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        wheel: [jaxlib, jax_cuda12_plugin, jax_cuda12_pjrt]
+        cuda: ['12', '13']
+        wheel: [jaxlib, plugin, pjrt]
     uses: ./.github/workflows/native-wheel.yml
     with:
       wheel: ${{ matrix.wheel }}
+      cuda: ${{ matrix.cuda }}
 
   python:
     runs-on: ubuntu-24.04
@@ -34,7 +36,7 @@ jobs:
           name: wheel-jax
           path: dist/*.whl
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   solver:
     runs-on: ubuntu-24.04
@@ -51,23 +53,33 @@ jobs:
         with:
           name: solver
           path: solver.tar.gz
-          retention-days: 1
+          retention-days: 7
 
   smoke:
     needs: [native, python, solver]
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda: ['12', '13']
+    env:
+      CUDA_MAJOR: ${{ matrix.cuda }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v6
         with:
-          pattern: wheel-*
+          name: wheel-jax
+          path: dist
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: wheel-cuda${{ matrix.cuda }}-*
           merge-multiple: true
           path: dist
       - name: Check all four wheels together on CPU
         run: |
-          for package in jax jaxlib jax_cuda12_plugin jax_cuda12_pjrt; do
+          for package in jax jaxlib "jax_cuda${CUDA_MAJOR}_plugin" "jax_cuda${CUDA_MAJOR}_pjrt"; do
             python -m zipfile -t dist/"$package"-*.whl
           done
           python -m venv smoke
