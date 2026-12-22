@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+case "$WHEEL" in
+  jaxlib|jax_cuda12_plugin|jax_cuda12_pjrt) ;;
+  *) exit 2 ;;
+esac
+cd "$RUNNER_TEMP/build/jax"
+# Configure with the full list so even the jaxlib-only job gets CUDA flags.
+python build/build.py build --configure_only --bazel_path="$RUNNER_TEMP/bazel" \
+  --wheels=jaxlib,jax-cuda-plugin,jax-cuda-pjrt --cuda_version=12.4.1 \
+  --cuda_compute_capabilities=8.6 --local_xla_path="$RUNNER_TEMP/build/xla" \
+  --bazel_options=--jobs=4
+limit=300m
+if [[ "$RESUME" == true ]]; then
+  tar --zstd -xf "$RUNNER_TEMP/cache.tar.zst" -C "$RUNNER_TEMP"
+  limit=325m
+fi
+# The disk cache contains completed actions even if Bazel is interrupted.
+mkdir -p "$RUNNER_TEMP/cache"
+status=0
+timeout -k 90s -s INT "$limit" "$RUNNER_TEMP/bazel" --host_jvm_args=-Xmx4096m build \
+  --config=cuda_libraries_from_stubs --disk_cache="$RUNNER_TEMP/cache" \
+  "//jaxlib/tools:${WHEEL}_wheel" 2>&1 | tee "$RUNNER_TEMP/build.log" || status=$?
+echo "::notice::$(df -h --output=avail . | tail -1) free, $(du -sh "$RUNNER_TEMP/cache" | cut -f1) in Bazel cache"
+tail -10 "$RUNNER_TEMP/build.log" | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "::notice::%s\n",substr($0,1,450)}'
+if [[ "$status" == 124 && "$RESUME" == false ]]; then
+  test -d "$RUNNER_TEMP/cache/ac"
+  tar -C "$RUNNER_TEMP" -cf - cache | zstd -T2 -1 -o "$RUNNER_TEMP/cache.tar.zst"
+  echo 'resume=true' >> "$GITHUB_OUTPUT"
+  exit 0
+fi
+if (( status != 0 )); then exit "$status"; fi
+python -m zipfile -t bazel-bin/jaxlib/tools/dist/"$WHEEL"-*.whl
+mkdir -p "$RUNNER_TEMP/wheel"
+cp bazel-bin/jaxlib/tools/dist/"$WHEEL"-*.whl "$RUNNER_TEMP/wheel/"

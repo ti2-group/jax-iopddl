@@ -1,0 +1,56 @@
+name: Compile a pinned JAX CUDA target
+description: Build a single wheel and transfer Bazel's disk cache if time runs short
+inputs:
+  wheel:
+    description: Native wheel package
+    required: true
+  resume:
+    description: Restore the first job's disk cache
+    default: 'false'
+outputs:
+  resume:
+    description: Whether compilation needs another job
+    value: ${{ steps.build.outputs.resume }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - shell: bash
+      run: |
+        test "$RUNNER_ENVIRONMENT" = github-hosted
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+        df -h .
+        python -m pip install -r requirements-tools.txt
+        curl --retry 3 -fsSL https://github.com/bazelbuild/bazel/releases/download/7.4.1/bazel-7.4.1-linux-x86_64 -o "$RUNNER_TEMP/bazel"
+        echo "c97f02133adce63f0c28678ac1f21d65fa8255c80429b588aeeba8a1fac6202b  $RUNNER_TEMP/bazel" | sha256sum -c -
+        chmod +x "$RUNNER_TEMP/bazel"
+        bash integrations/modern_jax/prepare_sources.sh "$RUNNER_TEMP/build"
+    - if: inputs.resume == 'true'
+      uses: actions/download-artifact@v5
+      with:
+        name: cache-${{ inputs.wheel }}
+        path: ${{ runner.temp }}
+    - id: build
+      shell: bash
+      env:
+        WHEEL: ${{ inputs.wheel }}
+        RESUME: ${{ inputs.resume }}
+      run: bash "$GITHUB_ACTION_PATH/build.sh"
+    - if: steps.build.outputs.resume == 'true'
+      uses: actions/upload-artifact@v6
+      with:
+        name: cache-${{ inputs.wheel }}
+        path: ${{ runner.temp }}/cache.tar.zst
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 1
+        overwrite: true
+    - if: steps.build.outputs.resume != 'true'
+      uses: actions/upload-artifact@v6
+      with:
+        name: wheel-${{ inputs.wheel }}
+        path: ${{ runner.temp }}/wheel/*.whl
+        if-no-files-found: error
+        retention-days: 1

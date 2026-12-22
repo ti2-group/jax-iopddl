@@ -1,0 +1,37 @@
+name: Build one native wheel
+on:
+  workflow_call:
+    inputs:
+      wheel:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    outputs:
+      resume: ${{ steps.compile.outputs.resume }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - id: compile
+        uses: ./.github/actions/native
+        with:
+          wheel: ${{ inputs.wheel }}
+
+  resume:
+    needs: build
+    if: needs.build.outputs.resume == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/native
+        with:
+          wheel: ${{ inputs.wheel }}
+          resume: 'true'
