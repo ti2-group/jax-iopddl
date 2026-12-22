@@ -33,7 +33,8 @@ jobs:
               done
               echo "jax-cuda${major}-plugin[with-cuda]" > requirements.txt
               if [[ "$major" == 12 ]]; then
-                echo 'nvidia-cudnn-cu12==9.8.*' >> requirements.txt
+                echo 'nvidia-cudnn-cu12==9.8.0.87' >> requirements.txt
+                echo 'nvidia-cublas-cu12==12.8.5.5' >> requirements.txt
               fi
               sha256sum *.whl iopddl LICENSE.md requirements.txt > SHA256SUMS
             )
@@ -50,7 +51,7 @@ jobs:
           | CUDA 12.4.1 | Tesla P100 (SM 60), V100 (SM 70), A100 (SM 80), RTX A6000 (SM 86) |
           | CUDA 13.0.0 | A100 (SM 80), RTX A6000 (SM 86) |
 
-          CUDA 12 pins cuDNN 9.8 for Pascal and Volta. Use a compatible NVIDIA driver. These are build targets. CI checked the solver protocol and CPU import for each variant. Hardware-specific kernels and model requirements still apply.
+          CUDA 12 pairs cuDNN 9.8 with cuBLAS 12.8 for Pascal and Volta compatibility. Both CUDA variants passed a two-GPU auto-sharding and numerical test on RTX A6000. P100, V100 and A100 hardware tests are pending. Use a compatible NVIDIA driver. These are build targets. CI checked the solver protocol and CPU import for each variant. Hardware-specific kernels and model requirements still apply.
 
           Download one archive, extract it, and run inside the extracted folder
 
@@ -67,5 +68,13 @@ jobs:
 
           Enable auto-SPMD partitioning in the workload to invoke the solver. [Build and test run](https://github.com/ti2-group/jax-iopddl/actions/runs/51114155268)
           NOTES
-          gh release create v0.1.0-rc.2 assets/* --target "$SOURCE_SHA" --prerelease \
-            --title "JAX IOPDDL preview 2 · CUDA 12 and 13 · Linux x86-64" --notes-file notes.md
+          gh release create v0.1.0-rc.3 assets/* --target "$SOURCE_SHA" --prerelease \
+            --title "JAX IOPDDL preview 3 · CUDA 12 and 13 · Linux x86-64" --notes-file notes.md
+
+          gh release view v0.1.0-rc.2 --json body --jq .body > previous.md
+          {
+            echo '**Superseded by [preview 3](https://github.com/ti2-group/jax-iopddl/releases/tag/v0.1.0-rc.3).** Use preview 3 for CUDA 12. Preview 2 can select incompatible cuBLAS 12.9 with cuDNN 9.8.'
+            echo
+            cat previous.md
+          } > warning.md
+          gh release edit v0.1.0-rc.2 --notes-file warning.md
