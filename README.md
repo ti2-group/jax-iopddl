@@ -1,7 +1,7 @@
 # JAX IOPDDL
 
 Patched JAX and OpenXLA wheels with the IOPDDL automatic sharding solver.
-[Download the preview bundles](https://github.com/ti2-group/jax-iopddl/releases/tag/v0.1.0-rc.2).
+[Download the preview bundles](https://github.com/ti2-group/jax-iopddl/releases/tag/v0.1.0-rc.3).
 
 ## Install on Linux x86-64
 
@@ -13,13 +13,13 @@ The solver is built on Ubuntu 24.04 and requires libgomp and a compatible libstd
 | CUDA 12 | P100 (6.0), V100 (7.0), A100 (8.0), RTX A6000 (8.6) |
 | CUDA 13 | A100 (8.0), RTX A6000 (8.6) |
 
-Select one bundle in a fresh directory. CUDA 12 uses cuDNN 9.8 for Pascal and Volta.
+Select one bundle in a fresh directory. CUDA 12 pairs cuBLAS 12.8 with cuDNN 9.8 for Pascal and Volta.
 Hardware support for individual kernels and data types varies.
 
 ```bash
 set -e
 cuda=12  # or 13
-base=https://github.com/ti2-group/jax-iopddl/releases/download/v0.1.0-rc.2
+base=https://github.com/ti2-group/jax-iopddl/releases/download/v0.1.0-rc.3
 bundle=jax-iopddl-cuda${cuda}-cp312-linux-x86_64
 curl -fLSs "$base/$bundle.tar.gz" -o "$bundle.tar.gz"
 curl -fLSs "$base/SHA256SUMS" -o SHA256SUMS
