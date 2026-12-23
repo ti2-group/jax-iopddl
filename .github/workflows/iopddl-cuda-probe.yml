@@ -48,10 +48,17 @@ jobs:
         with:
           python-version: '3.12'
       - run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DIOPDDL_STATIC_SOLVER=ON
           cmake --build build -j 4
           ctest --test-dir build --output-on-failure
           python -m pip wheel --no-deps . -w dist
+          unzip -p dist/jax_iopddl-*.whl '*/scripts/iopddl' > wheel-solver
+          cmp build/iopddl wheel-solver
+          readelf --wide --program-headers --dynamic wheel-solver > elf.txt
+          if grep -Eq 'INTERP|NEEDED' elf.txt; then
+            cat elf.txt
+            exit 1
+          fi
       - uses: actions/upload-artifact@v6
         with:
           name: wheel-api
@@ -95,6 +102,7 @@ jobs:
             python -m zipfile -t dist/"$package"-*.whl
           done
           python -m venv smoke
+          smoke/bin/python -m pip install --dry-run dist/*.whl -r "source/packaging/cuda${CUDA_MAJOR}.txt"
           smoke/bin/python -m pip install dist/*.whl
           JAX_PLATFORMS=cpu smoke/bin/python -c 'import jax; print(jax.__version__, jax.devices())'
           export PATH="$PWD/smoke/bin:$PATH" JAX_PLATFORMS=cpu

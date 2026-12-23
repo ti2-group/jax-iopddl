@@ -1,25 +1,25 @@
 # JAX IOPDDL
 
 Patched JAX and OpenXLA wheels with the IOPDDL automatic sharding solver.
-[Download the preview bundles](https://github.com/ti2-group/jax-iopddl/releases/tag/v0.1.0-rc.4).
+[Download the preview bundles](https://github.com/ti2-group/jax-iopddl/releases/tag/v0.1.0-rc.5).
 
 ## Install on Linux x86-64
 
 Use CPython 3.12 and an NVIDIA driver compatible with your CUDA version.
-The solver is built on Ubuntu 24.04 and requires libgomp and a compatible libstdc++.
+The wheel contains a statically linked CPU solver. It runs without a system C++ or OpenMP runtime. JAX and the CUDA libraries still use the host driver and system libraries.
 
 | Bundle | Compiled targets |
 | --- | --- |
 | CUDA 12 | P100 (6.0), V100 (7.0), A100 (8.0), RTX A6000 (8.6) |
 | CUDA 13 | A100 (8.0), RTX A6000 (8.6) |
 
-Select one bundle in a fresh directory. CUDA 12 pairs cuBLAS 12.8 with cuDNN 9.8 for Pascal and Volta.
+Select one bundle in a fresh directory. CUDA 12 pins cuBLAS 12.8, cuDNN 9.8 and NCCL 2.21.5 for Pascal and Volta. Keep the bundled requirements file in the install command.
 Hardware support for individual kernels and data types varies.
 
 ```bash
 set -e
 cuda=12  # or 13
-base=https://github.com/ti2-group/jax-iopddl/releases/download/v0.1.0-rc.4
+base=https://github.com/ti2-group/jax-iopddl/releases/download/v0.1.0-rc.5
 bundle=jax-iopddl-cuda${cuda}-cp312-linux-x86_64
 curl -fLSs "$base/$bundle.tar.gz" -o "$bundle.tar.gz"
 curl -fLSs "$base/SHA256SUMS" -o SHA256SUMS
@@ -32,6 +32,22 @@ source .venv/bin/activate
 python -m pip install ./*.whl -r requirements.txt
 python -c 'import jax; print(jax.devices("gpu"))'
 ```
+
+## Ara cluster
+
+Use the CUDA 12 bundle with V100 and P100 GPUs. On Ara, load
+`module load intel/python/2025.0.0` before the installation above and use
+`python -m venv .venv` if needed. Run the GPU check inside a Slurm allocation.
+For example, from the extracted directory with an installed environment
+
+```bash
+srun -p s_mgx1 --gres=gpu:v100:2 -c 6 --mem=24G -t 00:15:00 \
+  .venv/bin/python -c 'import jax_iopddl as io; print(io.Optimizer(mesh=(2,)).cost_model)'
+```
+
+Leave `CUDA_VISIBLE_DEVICES` under Slurm control. Ara's V100 driver 550.54.14
+failed to initialize a two-GPU communicator with NCCL 2.32.7. The CUDA 12
+bundle uses the version that passed the collective and optimizer checks.
 
 ## Automatic sharding
 

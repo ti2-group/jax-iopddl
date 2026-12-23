@@ -1,0 +1,1 @@
+jax-cuda13-plugin[with-cuda]

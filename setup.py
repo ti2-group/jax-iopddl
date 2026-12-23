@@ -15,7 +15,15 @@ class Solver(build_scripts):
     def run(self):
         root = Path(__file__).parent.resolve()
         subprocess.run(
-            ["cmake", "-S", str(root), "-B", "build", "-DCMAKE_BUILD_TYPE=Release"],
+            [
+                "cmake",
+                "-S",
+                str(root),
+                "-B",
+                "build",
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DIOPDDL_STATIC_SOLVER=ON",
+            ],
             check=True,
         )
         subprocess.run(
