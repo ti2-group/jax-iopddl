@@ -244,7 +244,7 @@ class Optimizer:
             XLA_IOPDDL_SEED=str(self.seed),
             XLA_AUTO_SHARDING_MEMORY_BUDGET_BYTES=str(self.memory_budget),
         )
-        return dict(
+        options = dict(
             use_auto_spmd_partitioning=True,
             auto_spmd_partitioning_mesh_shape=self.mesh,
             auto_spmd_partitioning_mesh_ids=tuple(
@@ -252,6 +252,10 @@ class Optimizer:
             ),
             iopddl_request=json.dumps(env, sort_keys=True),
         )
+
+        if self._config.get("legacy_cuda", {}).get("disable_command_buffers"):
+            options["xla_gpu_enable_command_buffer"] = ""
+        return options
 
     def _compile(self, fn, args, kwargs, model, directory):
         import jax

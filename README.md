@@ -49,6 +49,17 @@ Leave `CUDA_VISIBLE_DEVICES` under Slurm control. Ara's V100 driver 550.54.14
 failed to initialize a two-GPU communicator with NCCL 2.32.7. The CUDA 12
 bundle uses the version that passed the collective and optimizer checks.
 
+On P100 and V100 devices with driver 550.54.14, the optimizer and calibration
+default `NCCL_CUMEM_ENABLE` and `NCCL_CUMEM_HOST_ENABLE` to `0` for the
+process. Call the optimizer before the first NCCL collective. For these
+devices the optimizer disables XLA command buffers for its compilations
+because the driver rejected a CUDA graph memset during Gemma inference.
+Explicit NCCL environment variables and the corresponding XLA flag take
+precedence. Other GPUs and drivers keep their existing settings.
+
+On 16 GiB cards, set `XLA_PYTHON_CLIENT_PREALLOCATE=false` before starting
+Python so the calibration and compilation subprocesses have free GPU memory.
+
 ## Automatic sharding
 
 The fifth wheel installs the Python optimizer and solver executable together.

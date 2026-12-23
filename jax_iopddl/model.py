@@ -35,6 +35,22 @@ def shape_of(mesh):
     return shape
 
 
+def _runtime_defaults(devices, inventory):
+    """Apply the tested legacy-driver defaults before the first NCCL collective."""
+    driver = inventory[0].split(",")[-2].strip()
+    if driver != "550.54.14" or not all(
+        "V100" in d.device_kind or "P100" in d.device_kind for d in devices
+    ):
+        return {}
+    # NCCL initializes process-wide. Preserve explicit application overrides.
+    keys = ("NCCL_CUMEM_ENABLE", "NCCL_CUMEM_HOST_ENABLE")
+    settings = {key: os.environ.setdefault(key, "0") for key in keys}
+    # Scope the CUDA graph workaround to this optimizer's executables.
+    if "--xla_gpu_enable_command_buffer" not in os.environ.get("XLA_FLAGS", ""):
+        settings["disable_command_buffers"] = True
+    return {"legacy_cuda": settings}
+
+
 def hardware(mesh):
     import jax
     import jaxlib
@@ -60,6 +76,7 @@ def hardware(mesh):
         if name.startswith(("jax-cuda", "nvidia-")):
             versions[name] = dist.version
     return dict(
+        **_runtime_defaults(selected, inventory.splitlines()),
         version=1,
         mesh=list(mesh),
         jax=jax.__version__,
@@ -174,6 +191,8 @@ def _probe(config, warmup, iterations, timing_batch, collectives):
     shape = config["mesh"]
     env = dict(os.environ, XLA_PYTHON_CLIENT_PREALLOCATE="false")
     env.pop("XLA_FLAGS", None)
+    if config.get("legacy_cuda", {}).get("disable_command_buffers"):
+        env["XLA_FLAGS"] = "--xla_gpu_enable_command_buffer="
     with tempfile.TemporaryDirectory() as work:
         path = Path(work) / "profile.json"
         command = [

@@ -1,12 +1,14 @@
 """CPU checks for the installed package and the calibration cache."""
 
+import os
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
 import jax_iopddl as io
 from jax_iopddl.refinement import merge
-from jax_iopddl.model import _path
+from jax_iopddl.model import _path, _runtime_defaults
 
 
 class OptimizerTests(unittest.TestCase):
@@ -66,6 +68,25 @@ class OptimizerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             io.Optimizer((2,), solver="cp_sat", timeout=301)
         self.assertEqual(io.GiB(1.5), 1610612736)
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_legacy_driver(self):
+        volta = [SimpleNamespace(device_kind="Tesla V100-SXM2-16GB")]
+        ampere = [SimpleNamespace(device_kind="NVIDIA A100")]
+        inventory = ["0, Tesla V100-SXM2-16GB, 16384, 550.54.14, 7.0"]
+        self.assertEqual(_runtime_defaults(ampere, inventory), {})
+        self.assertEqual(
+            _runtime_defaults(volta, [inventory[0].replace("550.", "595.")]), {}
+        )
+        self.assertNotIn("NCCL_CUMEM_ENABLE", os.environ)
+        config = _runtime_defaults(volta, inventory)
+        self.assertTrue(config["legacy_cuda"]["disable_command_buffers"])
+        self.assertEqual(os.environ["NCCL_CUMEM_ENABLE"], "0")
+        os.environ["NCCL_CUMEM_ENABLE"] = "1"
+        os.environ["XLA_FLAGS"] = "--xla_gpu_enable_command_buffer=FUSION"
+        custom = _runtime_defaults(volta, inventory)["legacy_cuda"]
+        self.assertEqual(custom["NCCL_CUMEM_ENABLE"], "1")
+        self.assertNotIn("disable_command_buffers", custom)
 
     def test_roundtrip(self):
         with tempfile.TemporaryDirectory() as work:
