@@ -1,0 +1,4 @@
+include main.cpp CMakeLists.txt LICENSE.md
+graft toulbar
+graft sysinfo
+graft tests

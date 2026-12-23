@@ -1,7 +1,7 @@
 # JAX IOPDDL
 
 Patched JAX and OpenXLA wheels with the IOPDDL automatic sharding solver.
-[Download the preview bundles](https://github.com/ti2-group/jax-iopddl/releases/tag/v0.1.0-rc.3).
+[Download the preview bundles](https://github.com/ti2-group/jax-iopddl/releases/tag/v0.1.0-rc.4).
 
 ## Install on Linux x86-64
 
@@ -19,7 +19,7 @@ Hardware support for individual kernels and data types varies.
 ```bash
 set -e
 cuda=12  # or 13
-base=https://github.com/ti2-group/jax-iopddl/releases/download/v0.1.0-rc.3
+base=https://github.com/ti2-group/jax-iopddl/releases/download/v0.1.0-rc.4
 bundle=jax-iopddl-cuda${cuda}-cp312-linux-x86_64
 curl -fLSs "$base/$bundle.tar.gz" -o "$bundle.tar.gz"
 curl -fLSs "$base/SHA256SUMS" -o SHA256SUMS
@@ -30,14 +30,76 @@ sha256sum -c SHA256SUMS
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install ./*.whl -r requirements.txt
-install -m755 iopddl "$VIRTUAL_ENV/bin/iopddl"
-export XLA_AUTO_SHARDING_SOLVER=iopddl
-export XLA_IOPDDL_SOLVER_PATH="$VIRTUAL_ENV/bin/iopddl"
 python -c 'import jax; print(jax.devices("gpu"))'
 ```
 
-Set the two environment variables before importing JAX. The workload must
-enable automatic SPMD partitioning on a device mesh to invoke the solver.
+## Automatic sharding
+
+The fifth wheel installs the Python optimizer and solver executable together.
+Use at least two local NVIDIA GPUs and the matching patched JAX wheels.
+
+```python
+import numpy as np
+import jax_iopddl as io
+
+optimizer = io.Optimizer(mesh=(2,), cost_model="auto", refine="auto")
+
+@optimizer.jit
+def project(x, w):
+    return (x @ w) @ w
+
+x = np.ones((256, 1024), np.float32)
+w = np.full((1024, 1024), 0.5, np.float32)
+y = project(x, w)
+print(project.plan.summary())
+print(project.plan.benchmark(x, w).summary())
+```
+
+For eight GPUs use `mesh=(2, 4)`. Devices follow local JAX order. The API
+creates automatic mesh axes. Without a named input layout the smallest input
+is replicated to carry the mesh. Use `optimizer.jax_mesh` for explicit layouts.
+For large models, compile from `jax.ShapeDtypeStruct` inputs, then load weights
+according to `plan.input_shardings`. Host callbacks are unsupported.
+
+```python
+model = io.calibrate(mesh=(2,), dtypes=("float32",))
+model.save("profile.json")
+optimizer = io.Optimizer(mesh=(2,), cost_model=io.CostModel.load("profile.json"),
+                         memory_budget=io.GiB(40), timeout=60)
+plan = optimizer.compile(lambda x, w: (x @ w) @ w, x, w)
+print(plan.solver, plan.coverage)
+y = plan(x, w)
+```
+
+Automatic mode calibrates on first use. Run with idle GPUs. It measures
+GEMMs, memory bandwidth, device launch intervals and collectives across
+mesh axes. Explicit calibration refreshes the baseline. Automatic lookup
+reuses compatible profiles including refinements in
+`~/.cache/jax-iopddl` (override with `cache_dir` or `JAX_IOPDDL_CACHE_DIR`).
+A mesh, device order, topology, driver or CUDA package mismatch rejects
+an explicit snapshot and gives automatic mode a separate cache entry.
+
+* `refine="warn"` (default) reports coverage gaps without profiling more kernels.
+* `"auto"` measures missing or noisy supported GEMM shapes from optimized HLO
+  and recompiles once. New layouts can still have gaps.
+* `"always"` remeasures every supported GEMM in that graph once.
+* `"never"` skips refinement and coverage warnings.
+
+Refinement does not fit end-to-end runtimes. Collective gaps are reported only.
+Use `fused_int8=True` for the supported row-scaled INT8 dequantization pattern.
+The optional `solver="cp_sat"` needs a separately installed
+`iopddl-openxla-cpsat` and accepts 1–300 seconds.
+
+Each compile runs the compiler in a separate process to isolate calibration
+tables. The timeout applies to each solver call. Compilation time includes
+the solver and any refinement pass, excluding initial hardware calibration.
+The objective is a predicted duration in nanoseconds. Solver elapsed time
+and first publication of the best incumbent are in seconds when available.
+Memory values are bytes per GPU. Compiled memory comes from XLA buffer
+assignment and excludes allocator overhead. The budget defaults to 95% of
+the smallest JAX device limit. A compiled plan above budget raises MemoryError.
+Benchmark samples are synchronized seconds excluding argument placement,
+with a warning for absolute prediction error above 25% of the median.
 
 ## CI
 

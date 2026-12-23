@@ -1,0 +1,283 @@
+"""Portable, immutable calibration snapshots and local, topology-aware caches."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import fcntl
+import hashlib
+from importlib import metadata
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+from .cost_model import compiler_environment, load_calibration
+from .benchmark_mesh_costs import KINDS
+
+
+class CostModelMismatchError(ValueError):
+    """The cost model describes a different machine configuration."""
+
+
+class CostModelWarning(UserWarning):
+    """Calibration is incomplete or an execution disagrees with the prediction."""
+
+
+def shape_of(mesh):
+    shape = tuple(mesh)
+    if not shape or any(type(n) is not int or n < 1 for n in shape):
+        raise ValueError("mesh must contain positive integer dimensions")
+    if math.prod(shape) < 2:
+        raise ValueError("XLA automatic partitioning requires at least two GPUs")
+    return shape
+
+
+def hardware(mesh):
+    import jax
+    import jaxlib
+
+    devices = jax.local_devices(backend="gpu")
+    if len(devices) < math.prod(mesh):
+        raise CostModelMismatchError(
+            f"mesh {mesh} needs {math.prod(mesh)} GPUs, got {len(devices)}"
+        )
+    selected = devices[: math.prod(mesh)]
+
+    def query(*args):
+        return subprocess.check_output(["nvidia-smi", *args], text=True)
+
+    topo = re.sub(r"\x1b\[[0-9;]*m", "", query("topo", "-m"))
+    inventory = query(
+        "--query-gpu=index,name,memory.total,driver_version,compute_cap",
+        "--format=csv,noheader,nounits",
+    )
+    versions = {}
+    for dist in metadata.distributions():
+        name = dist.metadata.get("Name", "").lower().replace("_", "-")
+        if name.startswith(("jax-cuda", "nvidia-")):
+            versions[name] = dist.version
+    return dict(
+        version=1,
+        mesh=list(mesh),
+        jax=jax.__version__,
+        jaxlib=jaxlib.__version__,
+        packages=versions,
+        platform=selected[0].client.platform_version,
+        order=os.getenv("CUDA_DEVICE_ORDER", "FASTEST_FIRST"),
+        visible=os.getenv("CUDA_VISIBLE_DEVICES"),
+        gpus=[[d.device_kind, str(d.compute_capability), d.id] for d in selected],
+        inventory=inventory.splitlines(),
+        topology=[line.split() for line in topo.splitlines() if line.startswith("GPU")],
+    )
+
+
+def _path(config, cache_dir):
+    base = Path(
+        cache_dir
+        or os.environ.get(
+            "JAX_IOPDDL_CACHE_DIR",
+            Path(os.getenv("XDG_CACHE_HOME", Path.home() / ".cache")) / "jax-iopddl",
+        )
+    )
+    return base / (
+        hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+        + ".json"
+    )
+
+
+@contextmanager
+def locked(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+@dataclass(frozen=True)
+class CostModel:
+    """Immutable JSON snapshot. The profile property returns a private copy."""
+
+    _json: str
+
+    @classmethod
+    def from_profile(cls, profile):
+        model = cls(json.dumps(profile, sort_keys=True, allow_nan=False))
+        model.environment()
+        return model
+
+    @classmethod
+    def load(cls, path):
+        return cls.from_profile(load_calibration(Path(path)))
+
+    @property
+    def profile(self):
+        return json.loads(self._json)
+
+    @property
+    def mesh(self):
+        return tuple(self.profile["mesh_shape"])
+
+    def validate(self, config):
+        if self.mesh != tuple(config["mesh"]):
+            raise CostModelMismatchError(
+                f"Calibrated mesh {self.mesh}, requested {tuple(config['mesh'])}"
+            )
+        saved = self.profile.get("hardware")
+        if not saved:
+            raise CostModelMismatchError(
+                "Missing hardware fingerprint. Recalibrate with io.calibrate()."
+            )
+        changes = [k for k in config if saved.get(k) != config[k]]
+        if changes:
+            raise CostModelMismatchError(
+                "Incompatible calibration: " + ", ".join(changes)
+            )
+
+    def save(self, path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, mode="w", delete=False
+        ) as tmp:
+            tmp.write(self._json + "\n")
+        os.replace(tmp.name, path)
+
+    def environment(self):
+        data = self.profile
+        return compiler_environment(
+            data,
+            mode="calibrated",
+            dot_throughput_model="idw_log_mnk",
+            rematerializable_memory_scale=1.0,
+            conv_throughput_model="idw_log_conv"
+            if data["kernel"].get("conv_samples")
+            else "scalar",
+        )
+
+    def summary(self):
+        p = self.profile
+        k = p["kernel"]
+        return (
+            f"{p.get('hardware', {}).get('gpus', [['unknown']])[0][0]} mesh={self.mesh}, "
+            f"{len(k['gemm_samples'])} GEMM samples, {k['memory_bytes_per_second'] / 1e9:.1f} GB/s, "
+            f"launch={k.get('device_kernel_launch_nanoseconds', k['launch_nanoseconds']) / 1e3:.2f} µs"
+        )
+
+    def __str__(self):
+        return self.summary()
+
+
+def _probe(config, warmup, iterations, timing_batch, collectives):
+    shape = config["mesh"]
+    env = dict(os.environ, XLA_PYTHON_CLIENT_PREALLOCATE="false")
+    env.pop("XLA_FLAGS", None)
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work) / "profile.json"
+        command = [
+            sys.executable,
+            str(Path(__file__).with_name("benchmark_mesh_costs.py")),
+            "--mesh-shape",
+            ",".join(map(str, shape)),
+            "--mesh-axis-names",
+            ",".join(f"axis{i}" for i in range(len(shape))),
+            "--warmups",
+            str(warmup),
+            "--iterations",
+            str(iterations),
+            "--kernel-iterations",
+            str(iterations),
+            "--timing-batch",
+            str(timing_batch),
+            "--sizes-kib",
+            "1,4,16,64,256",
+            "--sizes-mib",
+            "1,4,16,64",
+            "--collectives",
+            ",".join(collectives),
+            "--output",
+            str(path),
+        ]
+        subprocess.run(command, env=env, stdout=subprocess.DEVNULL, check=True)
+        data = load_calibration(path)
+        # Shardy may combine all mesh dimensions into a single physical axis.
+        if len(shape) > 1:
+            flat = Path(work) / "flat.json"
+            command[3] = str(math.prod(shape))
+            command[5] = "flat"
+            command[-1] = str(flat)
+            subprocess.run(
+                command + ["--kernel-from", str(path)],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                check=True,
+            )
+            data["postcompiled_collective_axes"] = load_calibration(flat)["axes"]
+    data["hardware"] = config
+    launch = subprocess.check_output(
+        [sys.executable, "-m", "jax_iopddl._launch"], env=env
+    )
+    data["kernel"].update(json.loads(launch))
+    if float(config["gpus"][0][1]) < 8:
+        data["kernel"]["bf16_backend_bytes_per_element"] = 4
+    return CostModel.from_profile(data)
+
+
+def calibrate(
+    mesh,
+    *,
+    cache_dir=None,
+    warmup=5,
+    iterations=20,
+    timing_batch=64,
+    collectives=KINDS,
+    dtypes=None,
+    force=True,
+):
+    """Explicit calibration refreshes the baseline. Automatic lookup uses force=False."""
+    shape = shape_of(mesh)
+    if any(type(n) is not int or n < 1 for n in (warmup, iterations, timing_batch)):
+        raise ValueError(
+            "warmup, iterations and timing_batch must be positive integers"
+        )
+    collectives = tuple(collectives)
+    if "all_reduce" not in collectives or set(collectives) - set(KINDS):
+        raise ValueError(f"Choose from {KINDS} and include all_reduce")
+    if isinstance(dtypes, str):
+        dtypes = (dtypes,)
+    config = hardware(shape)
+    path = _path(config, cache_dir)
+    with locked(path):
+        old = CostModel.load(path) if path.exists() else None
+        if old is not None:
+            old.validate(config)
+            if not force:
+                return old
+        model = _probe(config, warmup, iterations, timing_batch, collectives)
+        from .refinement import key, measure, merge
+
+        if old:
+            known = {key(r) for r in model.profile["kernel"]["gemm_samples"]}
+            model = merge(
+                model,
+                [
+                    r
+                    for r in old.profile["kernel"]["gemm_samples"]
+                    if key(r) not in known
+                ],
+            )
+        if dtypes is None:
+            dtypes = ("float16",) if float(config["gpus"][0][1]) < 8 else ()
+        if dtypes:
+            import numpy as np
+
+            shapes = [
+                (np.dtype(dt).name, *key(row)[1:])
+                for dt in dtypes
+                for row in model.profile["kernel"]["gemm_samples"][:12]
+            ]
+            model = merge(model, measure(shapes, warmup, iterations))
+        model.save(path)
+        return model
