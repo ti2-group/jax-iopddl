@@ -1,0 +1,88 @@
+name: Publish tested CUDA bundles
+on:
+  push:
+    branches: [release/ara-rc5]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_SHA: e76f0ccae9632f42dd87ec7d4367a4f35992f498
+      RUN_ID: '51222630777'
+    steps:
+      - name: Confirm source and package each CUDA variant separately
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '.head_sha + ":" + .conclusion')" = "$SOURCE_SHA:success"
+          gh run download "$RUN_ID" --pattern 'wheel-*' --dir artifacts
+          mkdir assets
+          for major in 12 13; do
+            dir="jax-iopddl-cuda${major}-cp312-linux-x86_64"
+            mkdir "$dir"
+            cp artifacts/wheel-api/*.whl artifacts/wheel-jax/*.whl artifacts/wheel-cuda"$major"-*/*.whl "$dir/"
+            gh api "repos/$GH_REPO/contents/LICENSE.md?ref=$SOURCE_SHA" -H 'Accept: application/vnd.github.raw+json' > "$dir/LICENSE.md"
+            (
+              cd "$dir"
+              for pkg in jax_iopddl jax jaxlib "jax_cuda${major}_pjrt" "jax_cuda${major}_plugin"; do
+                python -m zipfile -t "$pkg"-*.whl
+              done
+              gh api "repos/$GH_REPO/contents/packaging/cuda${major}.txt?ref=$SOURCE_SHA" -H 'Accept: application/vnd.github.raw+json' > requirements.txt
+              grep -Fx "jax-cuda${major}-plugin[with-cuda]" requirements.txt
+              sha256sum *.whl LICENSE.md requirements.txt > SHA256SUMS
+            )
+            tar -cf "assets/$dir.tar.gz" -I 'gzip -1' "$dir"
+          done
+          (cd assets && sha256sum *.tar.gz > SHA256SUMS)
+      - name: Publish preview
+        run: |
+          cat > notes.md <<'NOTES'
+          Choose one archive for Linux x86-64 and CPython 3.12. Each contains the jax-iopddl API and all four matching JAX wheels. The solver is now a static CPU executable inside the API wheel. This fixes missing GLIBC_2.38 and GLIBCXX_3.4.32 on AlmaLinux 9. JAX and CUDA still require compatible system libraries and an NVIDIA driver.
+
+          | Bundle | NVIDIA targets |
+          |---|---|
+          | CUDA 12.4.1 | Tesla P100 (SM 60), V100 (SM 70), A100 (SM 80), RTX A6000 (SM 86) |
+          | CUDA 13.0.0 | A100 (SM 80), RTX A6000 (SM 86) |
+
+          CUDA 12 pins cuDNN 9.8, cuBLAS 12.8 and NCCL 2.21.5. Keep requirements.txt in the install command. This configuration passed optimizer tests on P100 and V100 pairs on Ara with driver 550.54.14. NCCL 2.32.7 failed to initialize collectives on those V100s. Targets listed above describe the build, and individual kernels can have narrower requirements. On Ara use CUDA 12, load `intel/python/2025.0.0` and run the GPU check inside Slurm.
+
+          On P100 and V100 with driver 550.54.14, the optimizer defaults both NCCL cuMem options to zero and disables XLA command buffers for its compilations. Explicit user settings take precedence. For 16 GiB GPUs use `export XLA_PYTHON_CLIENT_PREALLOCATE=false` before Python.
+
+          Gemma 2 27B INT8 ran on four and eight V100s. **Numerical validation is incomplete.** The 1×4 run and replaying the previous 2×4 assignment matched all 32 earlier generated IDs. The new automatically refined 2×4 assignment matched zero of 32 IDs. Validate model outputs for your workload before relying on a plan.
+
+          Download one archive, extract it, and run inside the extracted folder
+
+          ```bash
+          sha256sum -c SHA256SUMS
+          python3.12 -m venv .venv
+          source .venv/bin/activate
+          python -m pip install ./*.whl -r requirements.txt
+          python -c 'import jax; print(jax.devices("gpu"))'
+          ```
+
+          Use two or more local GPUs. On first use the optimizer measures hardware costs, then reuses compatible cached profiles. The default warns about coverage gaps. Set `refine="auto"` to profile missing or unstable GEMMs and recompile once. No separate solver installation or XLA environment variables are required.
+
+          ```python
+          import jax_iopddl as io
+          import numpy as np
+
+          optimizer = io.Optimizer(mesh=(2,), cost_model="auto", refine="auto")
+
+          @optimizer.jit
+          def project(x, w):
+              return (x @ w) @ w
+
+          x = np.ones((256, 1024), np.float32)
+          w = np.full((1024, 1024), 0.5, np.float32)
+          y = project(x, w)
+          print(project.plan.summary())
+          print(project.plan.benchmark(x, w).summary())
+          ```
+
+          [API and limitations](https://github.com/ti2-group/jax-iopddl/blob/v0.1.0-rc.5/README.md) · [Build and test run](https://github.com/ti2-group/jax-iopddl/actions/runs/51222630777)
+          NOTES
+          gh release create v0.1.0-rc.5 assets/* --target "$SOURCE_SHA" --prerelease \
+            --title "JAX IOPDDL preview 5 · Portable solver · CUDA 12 and 13" --notes-file notes.md
