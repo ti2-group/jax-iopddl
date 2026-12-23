@@ -55,7 +55,10 @@ process. Call the optimizer before the first NCCL collective. For these
 devices the optimizer disables XLA command buffers for its compilations
 because the driver rejected a CUDA graph memset during Gemma inference.
 Explicit NCCL environment variables and the corresponding XLA flag take
-precedence. Other GPUs and drivers keep their existing settings.
+precedence. On these systems with eight or more GPUs, calibration defaults
+to two dependent collectives per timing sample, preserving all 20 timing
+iterations. Larger batches can exhaust NCCL allocations. Other GPUs and
+drivers keep their existing settings.
 
 On 16 GiB cards, set `XLA_PYTHON_CLIENT_PREALLOCATE=false` before starting
 Python so the calibration and compilation subprocesses have free GPU memory.

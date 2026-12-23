@@ -88,6 +88,24 @@ class OptimizerTests(unittest.TestCase):
         self.assertEqual(custom["NCCL_CUMEM_ENABLE"], "1")
         self.assertNotIn("disable_command_buffers", custom)
 
+    def test_collective_batch_default_and_override(self):
+        for shape, legacy, requested, expected in [
+            ((2, 4), True, None, 2),
+            ((2, 4), True, 8, 8),
+            ((2, 2), True, None, 64),
+            ((2, 4), False, None, 64),
+        ]:
+            config = dict(self.hardware, mesh=list(shape))
+            if legacy:
+                config["legacy_cuda"] = {"NCCL_CUMEM_ENABLE": "0"}
+            with (
+                tempfile.TemporaryDirectory() as work,
+                patch("jax_iopddl.model.hardware", return_value=config),
+                patch("jax_iopddl.model._probe", return_value=self.model) as probe,
+            ):
+                io.calibrate(shape, cache_dir=work, timing_batch=requested)
+                self.assertEqual(probe.call_args.args[1:4], (5, 20, expected))
+
     def test_roundtrip(self):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "cost.json"

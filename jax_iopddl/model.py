@@ -250,14 +250,19 @@ def calibrate(
     cache_dir=None,
     warmup=5,
     iterations=20,
-    timing_batch=64,
+    timing_batch=None,
     collectives=KINDS,
     dtypes=None,
     force=True,
 ):
     """Explicit calibration refreshes the baseline. Automatic lookup uses force=False."""
     shape = shape_of(mesh)
-    if any(type(n) is not int or n < 1 for n in (warmup, iterations, timing_batch)):
+    counts = (
+        (warmup, iterations)
+        if timing_batch is None
+        else (warmup, iterations, timing_batch)
+    )
+    if any(type(n) is not int or n < 1 for n in counts):
         raise ValueError(
             "warmup, iterations and timing_batch must be positive integers"
         )
@@ -267,6 +272,10 @@ def calibrate(
     if isinstance(dtypes, str):
         dtypes = (dtypes,)
     config = hardware(shape)
+    if timing_batch is None:
+        # The unrolled 64-collective probe can exhaust NCCL allocations on
+        # eight V100s with driver 550.54.14. Keep all timing iterations.
+        timing_batch = 2 if "legacy_cuda" in config and math.prod(shape) >= 8 else 64
     path = _path(config, cache_dir)
     with locked(path):
         old = CostModel.load(path) if path.exists() else None
