@@ -9,6 +9,9 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 import hashlib
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 import re
 
@@ -283,6 +286,62 @@ def write_crosscuts(problem, output, links):
         f.write(f"{len(links)}\n".encode())
         for a, b in links:
             f.write(f"{a} {b}\n".encode())
+
+
+def _apply(doc, links):
+    """Add ordinary contest edges. Each occurrence keeps its original lifetime."""
+    problem, ref = doc["problem"], doc["reference_plan"]
+    edges = problem["edges"]
+    if set(edges) != {"nodes", "costs"}:
+        raise ValueError("automatic crosscuts require the node-only compiler export")
+    follow = ref["follow"]
+    for a, b in links:
+        n = len(problem["nodes"]["costs"][a])
+        edges["nodes"].append([a, b])
+        edges["costs"].append(
+            [0 if i == j else 10**18 for i in range(n) for j in range(n)]
+        )
+        follow[b] = a
+    # The original follower array is flat and each new star joins leaders.
+    for i, parent in enumerate(follow):
+        if parent >= 0 and follow[parent] >= 0:
+            follow[i] = follow[parent]
+    initial = ref.get("initial_solution")
+    if initial is not None and any(initial[a] != initial[b] for a, b in links):
+        del ref["initial_solution"]
+
+
+def solve():
+    """Optimizer bridge. Match the current compile and run one external solve."""
+    source = Path(sys.argv[1])
+    directory = source.parent
+    mode = os.environ["IOPDDL_CROSSCUT_MODE"]
+    doc = json.loads(source.read_bytes())
+    (hlo,) = (directory / "xla_dump").glob("*before_auto_spmd_sharding.txt")
+    roles = _roles(
+        doc["reference_plan"], hlo, r"(?:^|[_.])(?:layers?|blocks?)[_.]+(\d+)[_.]"
+    )
+    links = match(
+        doc,
+        roles,
+        mode="relaxed" if mode == "combined" else mode,
+        period=1 if mode == "combined" else 2,
+    )
+    _apply(doc, links)
+    (directory / "crosscuts.json").write_text(json.dumps(dict(mode=mode, links=links)))
+    tied = directory / "problem-crosscuts.json"
+    tied.write_text(json.dumps(doc, separators=(",", ":")) + "\n")
+    args = sys.argv[2:]
+    result = subprocess.run([os.environ["IOPDDL_CROSSCUT_SOLVER"], str(tied), *args])
+    if result.returncode:
+        return result.returncode
+    output = Path(args[args.index("--solution-out") + 1])
+    solution = json.loads(output.read_bytes())
+    if solution.get("status") == "feasible":
+        choices = solution["strategies"]
+        if any(choices[a] != choices[b] for a, b in links):
+            raise ValueError("solver violated an automatic crosscut")
+    return 0
 
 
 def main():

@@ -22,7 +22,7 @@ def compile_isolated(request, backend, module, devices, options, callbacks):
     }
     environment.update(json.loads(request))
     environment["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
-    if "IOPDDL_INT8_SOLVER" in environment:
+    if "IOPDDL_INT8_SOLVER" in environment or "IOPDDL_CROSSCUT_MODE" in environment:
         # The StableHLO auto-sharding pass creates a second HLO module using
         # process defaults, before the executable's DebugOptions apply.
         dump = Path(environment["XLA_IOPDDL_DUMP_DIR"]) / "xla_dump"
@@ -56,7 +56,7 @@ def main():
 
     path = Path(sys.argv[1])
     options = xc.CompileOptions.ParseFromString((path / "options").read_bytes())
-    if "IOPDDL_INT8_SOLVER" in os.environ:
+    if "IOPDDL_INT8_SOLVER" in os.environ or "IOPDDL_CROSSCUT_MODE" in os.environ:
         dumps = Path(os.environ["XLA_IOPDDL_DUMP_DIR"]) / "xla_dump"
         debug = options.executable_build_options.debug_options
         debug.xla_dump_to = str(dumps)

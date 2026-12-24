@@ -29,6 +29,12 @@ The JSON envelope adds names, opcodes, ordered layouts, original price component
 
 ## Crosscuts
 
+For the Python optimizer use `io.Optimizer(mesh=(2,), crosscuts="exact")` or `optimizer.replace(crosscuts="relaxed")`. False disables crosscuts, True selects exact, and "combined" selects relaxed matching with period one. The automatic path runs inside the existing compile, after optional fused INT8 repricing, before the one solver call. It regenerates links during refinement. It recognizes numeric layer or block identifiers such as model_layers_0_kernel and blocks_2_weight in HLO parameter names. The default distinction by parity mirrors the alternating attention types on Ara. Unnamed, single-choice or ambiguous roles can yield no links. Inspect `plan.crosscut_count` or set dump_dir to retain crosscuts.json and problem-crosscuts.json alongside the original export. An incompatible optional initial assignment is discarded. The selected strategies are checked against the new ties and XLA checks the original graph.
+
+The automatic API path appends the stars to the original contest graph for the packaged IOPDDL or separate cp_sat adapter. The file interface below also supports direct built-in CP-SAT calls. Both encodings impose the same additional equalities. Select either automatic matching or a fixed crosscut_file.
+
+### Fixed links for direct XLA use
+
 Save the unmodified problem.json and the matching *before_auto_spmd_sharding.txt dump from one untied compile. For direct JAX use XLA_IOPDDL_DUMP_DIR and XLA_FLAGS with --xla_dump_to and --xla_dump_hlo_as_text. Use a fresh dump directory for each compile.
 
 ```bash
@@ -55,7 +61,7 @@ The exact sources are in integrations/modern_jax/overlays. To audit a prepared t
 
 ## Regression checks
 
-Run the following from the wheel checkout after installing into a fresh environment. The first three commands run on CPU. The last three need two GPUs. The external native executable is optional and can be passed as a second path to check_crosscuts.py via its JSON adapter.
+Run the following from the wheel checkout after installing into a fresh environment. The first three commands run on CPU. The last four need two GPUs. The external native executable is optional and can be passed as a second path to check_crosscuts.py via its JSON adapter.
 
 ```bash
 python tests/test_api.py
@@ -64,6 +70,7 @@ python tests/test_crosscuts.py "$(command -v iopddl)"
 python tests/check_builtin_cpsat.py
 python tests/check_crosscuts.py "$(command -v iopddl)"
 python tests/check_donation.py
+python tests/check_optimizer_crosscuts.py
 ```
 
 The native test is RecomputeAndCompressHloRematerializationTest.RematTupleDoesNotReleaseDeadOutputTwice in //xla/hlo/transforms/simplifiers:hlo_rematerialization_test. When running it from JAX as an external target, use the GoogleTest status-macro patch listed in XLA's MODULE.bazel. Bazel ignores dependency module overrides. In the local verification, a private copy of JAX's resolved GoogleTest 1.17.0 with that patch was supplied through --override_repository=googletest+=PATH. The test-only override is unnecessary for wheel compilation.

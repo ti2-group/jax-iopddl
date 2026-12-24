@@ -40,7 +40,7 @@ class OptimizerTests(unittest.TestCase):
         optimizer = SimpleNamespace(
             mesh=(2,), jax_mesh=SimpleNamespace(devices=SimpleNamespace(
                 flat=[SimpleNamespace(id=i) for i in range(2)])),
-            crosscut_file=None, fused_int8=False, timeout=60, forks=8, seed=8,
+            crosscuts=False, crosscut_file=None, fused_int8=False, timeout=60, forks=8, seed=8,
             memory_budget=1024, _config={},
         )
         with patch("jax_iopddl.optimizer._solver_binary", return_value="/solver"):
@@ -50,6 +50,25 @@ class OptimizerTests(unittest.TestCase):
                 env = json.loads(options["iopddl_request"])
                 self.assertEqual(env["XLA_AUTO_SHARDING_MODEL_RESHARDING_MEMORY"], "0")
                 self.assertEqual(env["XLA_AUTO_SHARDING_MEMORY_BUDGET_BYTES"], "1024")
+
+    def test_crosscut_options(self):
+        for invalid in ("typo", 1, None):
+            with self.assertRaisesRegex(ValueError, "crosscuts"):
+                io.Optimizer((2,), crosscuts=invalid)
+        with self.assertRaisesRegex(ValueError, "crosscut_file"):
+            io.Optimizer((2,), crosscuts=True, crosscut_file="other")
+        optimizer = SimpleNamespace(
+            mesh=(2,), jax_mesh=SimpleNamespace(devices=SimpleNamespace(
+                flat=[SimpleNamespace(id=i) for i in range(2)])),
+            crosscuts="relaxed", crosscut_file=None, fused_int8=True,
+            solver="cp_sat", timeout=60, forks=8, seed=8, memory_budget=1024, _config={},
+        )
+        with patch("jax_iopddl.optimizer._solver_binary", side_effect=lambda name: name):
+            env = json.loads(io.Optimizer._options(optimizer, self.model, Path("/dump"))["iopddl_request"])
+        self.assertEqual(env["XLA_IOPDDL_SOLVER_PATH"], "jax-iopddl-int8")
+        self.assertEqual(env["IOPDDL_INT8_SOLVER"], "jax-iopddl-crosscut-solver")
+        self.assertEqual(env["IOPDDL_CROSSCUT_MODE"], "relaxed")
+        self.assertEqual(env["IOPDDL_CROSSCUT_SOLVER"], "cp_sat")
 
     def test_auto_cache(self):
         with (

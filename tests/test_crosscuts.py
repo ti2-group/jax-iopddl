@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from check_builtin_cpsat import evaluate
-from jax_iopddl.crosscuts import match
+from jax_iopddl.crosscuts import _apply, match
 from test_solver_protocol import run
 
 HARD = 10**18
@@ -74,8 +74,11 @@ class CrosscutTests(unittest.TestCase):
                 (True, (3, 3, (1, 1, 0))),
             ]:
                 if tied:
-                    p["edges"]["nodes"].append([0, 1])
-                    p["edges"]["costs"].append([0, HARD, HARD, 0])
+                    doc = example()
+                    doc["reference_plan"]["initial_solution"] = [0, 1, 0]
+                    _apply(doc, match(doc, ROLES, mode="relaxed"))
+                    self.assertNotIn("initial_solution", doc["reference_plan"])
+                    p = doc["problem"]
                 scores = [
                     (*value, plan)
                     for plan in itertools.product(range(2), repeat=3)

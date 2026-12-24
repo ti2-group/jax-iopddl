@@ -15,3 +15,4 @@ packages = ["jax_iopddl"]
 [project.scripts]
 jax-iopddl-int8 = "jax_iopddl.solve_int8_dequantization:main"
 jax-iopddl-crosscuts = "jax_iopddl.crosscuts:main"
+jax-iopddl-crosscut-solver = "jax_iopddl.crosscuts:solve"

@@ -69,6 +69,7 @@ class Plan:
     compile_time: float
     refinement_time: float = 0
     initial_solver: SolverResult | None = None
+    crosscut_count: int = 0
 
     @property
     def predicted_time(self):
@@ -157,9 +158,17 @@ class Optimizer:
         forks=8,
         seed=8,
         fused_int8=False,
+        crosscuts=False,
         crosscut_file=None,
     ):
         self.mesh = shape_of(mesh)
+        if crosscuts is True:
+            crosscuts = "exact"
+        if crosscuts is not False and crosscuts not in ("exact", "relaxed", "combined"):
+            raise ValueError("crosscuts must be False, True, 'exact', 'relaxed' or 'combined'")
+        if crosscuts and crosscut_file is not None:
+            raise ValueError("choose either automatic crosscuts or crosscut_file")
+        self.crosscuts = crosscuts
         if refine not in ("never", "warn", "auto", "always"):
             raise ValueError("refine must be never, warn, auto or always")
         if not (cost_model == "auto" or isinstance(cost_model, CostModel)):
@@ -226,6 +235,7 @@ class Optimizer:
                 "forks",
                 "seed",
                 "fused_int8",
+                "crosscuts",
                 "crosscut_file",
             )
         }
@@ -237,6 +247,11 @@ class Optimizer:
         env = model.environment()
         if self.crosscut_file is not None:
             env["XLA_AUTO_SHARDING_CROSSCUT_FILE"] = str(self.crosscut_file)
+        # Price first so exact matching compares the costs seen by the solver.
+        if self.crosscuts:
+            env["IOPDDL_CROSSCUT_MODE"] = self.crosscuts
+            env["IOPDDL_CROSSCUT_SOLVER"] = solver
+            solver = _solver_binary("jax-iopddl-crosscut-solver")
         if self.fused_int8:
             env["IOPDDL_INT8_SOLVER"] = solver
             solver = _solver_binary("jax-iopddl-int8")
@@ -331,7 +346,15 @@ class Optimizer:
         hlo = directory / "final.hlo"
         hlo.write_text(executable.as_text())
         cov = analyze(hlo, model)
-        return Plan(executable, model, cov, solver, int(solution["max_usage"]), peak, 0)
+        count = 0
+        if self.crosscuts:
+            count = len(json.loads((directory / "crosscuts.json").read_bytes())["links"])
+        elif self.crosscut_file:
+            with self.crosscut_file.open("rb") as stream:
+                stream.readline()
+                count = int(stream.readline())
+        return Plan(executable, model, cov, solver, int(solution["max_usage"]), peak, 0,
+                    crosscut_count=count)
 
     def compile(self, fn, *args, **kwargs):
         with self._lock, tempfile.TemporaryDirectory(prefix="iopddl-plan-") as tmp:

@@ -160,8 +160,23 @@ a temporary artifact. The final job tests each complete wheel set on CPU.
 
 The source build fixes double subtraction of dead outputs during XLA
 rematerialization. The solver still needs an independent compiled-memory check.
-Use `jax-iopddl-crosscuts --help` to generate optional equality constraints
-from a matching untied graph and HLO dump. Pass the file to
-`Optimizer(..., crosscut_file=...)` or set `XLA_AUTO_SHARDING_CROSSCUT_FILE`
-before importing JAX for direct compilation. See the [model, examples and
-upstream inventory](docs/UPSTREAM.md). The default remains untied.
+Enable crosscuts directly when constructing an optimizer or with replace.
+
+```python
+optimizer = io.Optimizer(mesh=(2,), crosscuts="exact")
+plan = optimizer.compile(fn, *args)
+print(plan.crosscut_count)
+relaxed = optimizer.replace(crosscuts="relaxed")
+```
+
+* `False` (default) leaves layers untied.
+* `"exact"` or `True` matches repeated roles, ordered layouts and price tables.
+* `"relaxed"` permits different prices and preserves each occurrence's costs.
+* `"combined"` also allows matching across even and odd layers.
+
+All modes keep the original lifetimes and constrain only matched choices.
+The optimizer discovers links on the current graph with either external
+solver. No separate export or environment configuration is needed.
+A count of zero means no qualifying repetitions were found. See the
+[model and upstream inventory](docs/UPSTREAM.md) for recognized layer names,
+the direct XLA file interface and the built-in CP-SAT path.
