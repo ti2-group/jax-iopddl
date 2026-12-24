@@ -120,6 +120,22 @@ Use `fused_int8=True` for the supported row-scaled INT8 dequantization pattern.
 The optional `solver="cp_sat"` needs a separately installed
 `iopddl-openxla-cpsat` and accepts 1–300 seconds.
 
+The current source uses the [reference IOPDDL node solver](https://github.com/ti2-group/iopddl_experiments/tree/c069b7180dd5f48bfeffa002fad865eec86bb115/solver)
+with validated compiler incumbents and atomic JSON output. Memory constraints
+count live node buffers. Edges retain time costs and compatibility constraints.
+The optimizer disables temporary resharding memory on older compiler plugins too.
+The two in-tree CP-SAT formulations keep the objectives and constraints from [OpenXLA 1975d22](https://github.com/openxla/xla/tree/1975d22b488a0c4c68f4c65463a5f12591d79505/xla/hlo/experimental/auto_sharding).
+We check the parameter setter and solver status before reading any solution.
+The [OR-Tools 9.12 patch](integrations/modern_jax/overlays/jax/third_party/ortools_parameter_text.patch)
+uses protobuf text format for the parameter round trip. Run
+`python tests/check_builtin_cpsat.py` on two GPUs to compare the built-in
+solver against exhaustive enumeration on a six-node graph.
+For direct XLA comparisons with the external eight-worker binary, set
+`XLA_AUTO_SHARDING_CPSAT_WORKERS=8` and `XLA_AUTO_SHARDING_CPSAT_WALL_TIME=1`
+alongside `XLA_AUTO_SHARDING_TIMEOUT_SECONDS` before importing JAX. Without
+overrides the built-in backend retains 32 workers and deterministic time.
+These source changes do not modify previously published preview archives.
+
 Each compile runs the compiler in a separate process to isolate calibration
 tables. The timeout applies to each solver call. Compilation time includes
 the solver and any refinement pass, excluding initial hardware calibration.
@@ -139,3 +155,13 @@ pinned sources or build scripts create a new key. The previous compatible
 cache supplies candidates and Bazel checks individual action inputs.
 A five-hour checkpoint transfers unfinished builds to a fresh runner using
 a temporary artifact. The final job tests each complete wheel set on CPU.
+
+## Rematerialization and optional crosscuts
+
+The source build fixes double subtraction of dead outputs during XLA
+rematerialization. The solver still needs an independent compiled-memory check.
+Use `jax-iopddl-crosscuts --help` to generate optional equality constraints
+from a matching untied graph and HLO dump. Pass the file to
+`Optimizer(..., crosscut_file=...)` or set `XLA_AUTO_SHARDING_CROSSCUT_FILE`
+before importing JAX for direct compilation. See the [model, examples and
+upstream inventory](docs/UPSTREAM.md). The default remains untied.

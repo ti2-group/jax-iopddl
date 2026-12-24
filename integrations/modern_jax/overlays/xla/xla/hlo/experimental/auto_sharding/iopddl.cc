@@ -39,8 +39,7 @@ bool Node::operator==(const Node& other) const {
 }
 
 bool Edge::operator==(const Edge& other) const {
-  return nodes == other.nodes && interval == other.interval &&
-         strategies == other.strategies;
+  return nodes == other.nodes && strategies == other.strategies;
 }
 
 bool Problem::operator==(const Problem& other) const {
@@ -56,9 +55,6 @@ absl::StatusOr<TotalCost> Evaluate(const Problem& problem,
   TimeIdx max_time = 0;
   for (const Node& node : problem.nodes) {
     max_time = std::max(max_time, node.interval.second);
-  }
-  for (const Edge& edge : problem.edges) {
-    max_time = std::max(max_time, edge.interval.second);
   }
   TotalCost cost = 0;
   std::vector<TotalUsage> total_usages(max_time);
@@ -80,9 +76,6 @@ absl::StatusOr<TotalCost> Evaluate(const Problem& problem,
       strategy_idx += solution[node_idx];
     }
     cost += edge.strategies[strategy_idx].cost;
-    for (TimeIdx t = edge.interval.first; t < edge.interval.second; ++t) {
-      total_usages[t] += edge.strategies[strategy_idx].usage;
-    }
   }
   if (problem.usage_limit) {
     for (const TotalUsage& total_usage : total_usages) {

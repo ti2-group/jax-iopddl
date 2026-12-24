@@ -47,6 +47,7 @@ def main() -> None:
     assert example["status"] == "feasible"
     assert isinstance(example["objective"], str)
     assert len(example["strategies"]) == 5
+    assert 0 <= example["time_to_best_seconds"] <= example["elapsed_seconds"]
     assert example["seed"] == 1
     assert example["num_forks"] == 1
     assert example["usage_intervals"] == 7
@@ -58,10 +59,21 @@ def main() -> None:
     assert hard["objective"] == "0", hard
     assert hard["strategies"] in ([0, 1], [1, 0]), hard
 
-    edge_memory = run(binary, data / "edge_memory_constraint.json")
-    assert edge_memory["status"] == "feasible"
-    assert edge_memory["strategies"] in ([0, 1], [1, 0]), edge_memory
-    assert edge_memory["max_usage"] == 0, edge_memory
+    # The cheapest compatible pair exceeds the cap. The optimum needs the
+    # edge time cost to break the tie between the two remaining cheap pairs.
+    node_only = run(binary, data / "node_memory_constraint.json")
+    assert node_only["strategies"] == [1, 0], node_only
+    assert node_only["max_usage"] == 5, node_only
+    assert node_only["objective"] == "1", node_only
+
+    # Historical exports may still carry unused buffer metadata.
+    legacy = json.loads((data / "node_memory_constraint.json").read_text())
+    legacy["problem"]["edges"].update(edge_intervals=[[0, 3]], edge_usages=[[9] * 4])
+    with tempfile.TemporaryDirectory() as work:
+        path = pathlib.Path(work) / "legacy.json"
+        path.write_text(json.dumps(legacy))
+        old = run(binary, path)
+        assert old["strategies"] == [1, 0] and old["max_usage"] == 5, old
 
     compiler_incumbent = run(binary, data / "compiler_incumbent.json")
     assert compiler_incumbent["status"] == "feasible"

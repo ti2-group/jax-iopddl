@@ -19,6 +19,7 @@ limitations under the License.
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <string>
@@ -34,6 +35,7 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "xla/hlo/experimental/auto_sharding/auto_sharding_solver.h"
 #include "xla/hlo/experimental/auto_sharding/auto_sharding_iopddl.h"
+#include "xla/hlo/experimental/auto_sharding/auto_sharding_strategy.h"
 #include "xla/hlo/experimental/auto_sharding/iopddl.h"
 #include "tsl/platform/env.h"
 #include "tsl/platform/path.h"
@@ -86,16 +88,8 @@ bool IsDominated(const iopddl::Problem& problem, NodeIdx node,
             edge.strategies[candidate * right_size + other].cost;
         const auto alternative_cost =
             edge.strategies[alternative * right_size + other].cost;
-        const auto candidate_usage =
-            edge.strategies[candidate * right_size + other].usage;
-        const auto alternative_usage =
-            edge.strategies[alternative * right_size + other].usage;
-        if (alternative_cost > candidate_cost ||
-            alternative_usage > candidate_usage) {
-          return false;
-        }
+        if (alternative_cost > candidate_cost) return false;
         strictly_better |= alternative_cost < candidate_cost;
-        strictly_better |= alternative_usage < candidate_usage;
       }
     } else {
       for (NodeStrategyIdx other = 0;
@@ -104,16 +98,8 @@ bool IsDominated(const iopddl::Problem& problem, NodeIdx node,
             edge.strategies[other * right_size + candidate].cost;
         const auto alternative_cost =
             edge.strategies[other * right_size + alternative].cost;
-        const auto candidate_usage =
-            edge.strategies[other * right_size + candidate].usage;
-        const auto alternative_usage =
-            edge.strategies[other * right_size + alternative].usage;
-        if (alternative_cost > candidate_cost ||
-            alternative_usage > candidate_usage) {
-          return false;
-        }
+        if (alternative_cost > candidate_cost) return false;
         strictly_better |= alternative_cost < candidate_cost;
-        strictly_better |= alternative_usage < candidate_usage;
       }
     }
   }
@@ -159,7 +145,6 @@ PreparedProblem PrepareProblem(const iopddl::Problem& original,
         original.nodes[right].strategies.size();
     iopddl::Edge reduced_edge;
     reduced_edge.nodes = original_edge.nodes;
-    reduced_edge.interval = original_edge.interval;
     for (NodeStrategyIdx left_strategy :
          prepared.reduced_to_original[left]) {
       for (NodeStrategyIdx right_strategy :
@@ -399,17 +384,6 @@ std::string SerializeProblem(const iopddl::Problem& problem,
     if (i != 0) absl::StrAppend(&json, ",");
     AppendIntArray(problem.edges[i].strategies, /*usage=*/false, &json);
   }
-  absl::StrAppend(&json, "],\"edge_intervals\":[");
-  for (int64_t i = 0; i < problem.edges.size(); ++i) {
-    if (i != 0) absl::StrAppend(&json, ",");
-    absl::StrAppend(&json, "[", problem.edges[i].interval.first, ",",
-                    problem.edges[i].interval.second, "]");
-  }
-  absl::StrAppend(&json, "],\"edge_usages\":[");
-  for (int64_t i = 0; i < problem.edges.size(); ++i) {
-    if (i != 0) absl::StrAppend(&json, ",");
-    AppendIntArray(problem.edges[i].strategies, /*usage=*/true, &json);
-  }
   const int64_t usage_limit = problem.usage_limit.value_or(
       std::numeric_limits<int64_t>::max() / 4);
   absl::StrAppend(&json, "]},\"usage_limit\":", usage_limit, "}}\n");
@@ -439,14 +413,16 @@ absl::Status WriteOrtoolsArtifacts(
       evaluation.total.max_usage > std::numeric_limits<int64_t>::max()
           ? std::numeric_limits<int64_t>::max()
           : static_cast<int64_t>(evaluation.total.max_usage);
-  const std::string backend =
-      GetEnv("XLA_AUTO_SHARDING_ORTOOLS_BACKEND").value_or("cpsat");
+  const std::string backend = "cpsat";
   std::string json;
   absl::StrAppend(
       &json, "{\n  \"schema_version\": 1,\n  \"status\": \"feasible\",\n",
       "  \"backend\": \"ortools-", backend,
       "\",\n  \"objective\": \"", *exact_cost,
       "\",\n  \"proven_optimal\": ", solution.is_optimal ? "true" : "false",
+      ",\n  \"num_workers\": ", params.num_workers,
+      ",\n  \"deterministic_mode\": ", params.deterministic_mode ? "true" : "false",
+      ",\n  \"timeout_seconds\": ", request.solver_timeout().solver_timeout_in_seconds(),
       ",\n  \"elapsed_seconds\": ", absl::ToDoubleSeconds(elapsed),
       ",\n  \"max_usage\": ",
       max_usage_override.value_or(legacy_max_usage),
@@ -617,13 +593,6 @@ int64_t RequestPeakUsage(const AutoShardingSolverRequest& request,
       max_time = std::max(max_time, interval.second());
     }
   }
-  if (request.enable_memory_edge_costs()) {
-    for (const auto& interval : request.edge_intervals()) {
-      if (interval.first() <= interval.second()) {
-        max_time = std::max(max_time, interval.second());
-      }
-    }
-  }
   if (max_time < 0) return 0;
   std::vector<absl::int128> usage(max_time + 1, 0);
   for (NodeIdx node = 0; node < request.num_nodes(); ++node) {
@@ -635,21 +604,6 @@ int64_t RequestPeakUsage(const AutoShardingSolverRequest& request,
       usage[time] += bytes;
     }
   }
-  if (request.enable_memory_edge_costs()) {
-    for (EdgeIdx edge = 0; edge < request.edges_size(); ++edge) {
-      const auto& interval = request.edge_intervals(edge);
-      if (interval.first() > interval.second()) continue;
-      const NodeIdx left = request.edges(edge).first();
-      const NodeIdx right = request.edges(edge).second();
-      const int64_t edge_strategy =
-          strategies[left] * request.s_len(right) + strategies[right];
-      const int64_t bytes =
-          request.memory_edge_costs(edge).costs(edge_strategy);
-      for (int64_t time = interval.first(); time <= interval.second(); ++time) {
-        usage[time] += bytes;
-      }
-    }
-  }
   absl::int128 peak = 0;
   for (const absl::int128 bytes : usage) peak = std::max(peak, bytes);
   return peak > std::numeric_limits<int64_t>::max()
@@ -657,12 +611,105 @@ int64_t RequestPeakUsage(const AutoShardingSolverRequest& request,
              : static_cast<int64_t>(peak);
 }
 
+// Source node numbers differ across occurrences. All other layout information
+// (including operand order and device assignment) must agree.
+std::string InputLayout(std::string name) {
+  size_t pos = 0;
+  while ((pos = name.find("src=", pos)) != std::string::npos) {
+    pos += 4;
+    const size_t end = name.find_first_not_of("0123456789", pos);
+    if (end != std::string::npos && name[end] == ':') name.erase(pos, end - pos);
+  }
+  return name;
+}
+
+// Match ConvertToProblem's integer coefficients, including its constant edge
+// shifts. Preserve the request's original follower, alias and interval encoding.
+AutoShardingSolverRequest ContestRequest(
+    const AutoShardingSolverRequest& request, const iopddl::Problem& problem) {
+  AutoShardingSolverRequest result = request;
+  for (NodeIdx i = 0; i < request.num_nodes(); ++i) {
+    for (int j = 0; j < request.s_len(i); ++j) {
+      const auto& strategy = problem.nodes[i].strategies[j];
+      result.mutable_computation_costs(i)->set_costs(
+          j, strategy.cost == kInfinityInt ? kInfinityCost : strategy.cost);
+      result.mutable_communication_costs(i)->set_costs(j, 0);
+      result.mutable_memory_costs(i)->set_costs(j, strategy.usage);
+    }
+  }
+  for (int i = 0; i < request.edges_size(); ++i) {
+    auto* costs = result.mutable_resharding_costs(i);
+    for (int j = 0; j < costs->costs_size(); ++j) {
+      const auto cost = problem.edges[i].strategies[j].cost;
+      costs->set_costs(j, cost == kInfinityInt ? kInfinityCost : cost);
+    }
+  }
+  return result;
+}
+
 }  // namespace
+
+absl::Status ApplyCrosscuts(const char* path, AutoShardingSolverRequest& request) {
+  std::ifstream input(path);
+  std::string original;
+  if (!std::getline(input, original) ||
+      original + "\n" != SerializeProblem(ConvertToProblem(request), &request)) {
+    return absl::InvalidArgumentError("Crosscuts require the matching untied export");
+  }
+  int count;
+  if (!(input >> count) || count <= 0 || count >= request.num_nodes()) {
+    return absl::InvalidArgumentError("Invalid crosscut count");
+  }
+  std::vector<bool> anchor(request.num_nodes(), false);
+  for (int row = 0; row < count; ++row) {
+    int a, b;
+    if (!(input >> a >> b) || a < 0 || b < 0 || a >= request.num_nodes() ||
+        b >= request.num_nodes() || a == b || anchor[b] ||
+        request.s_follow(a) >= 0 || request.s_follow(b) >= 0 ||
+        request.s_len(a) <= 1 || request.s_len(a) != request.s_len(b) ||
+        request.opcodes(a) != request.opcodes(b)) {
+      return absl::InvalidArgumentError(absl::StrCat("Invalid crosscut row ", row));
+    }
+    for (int j = 0; j < request.s_len(a); ++j) {
+      if (request.strategy_names(a).names(j) != request.strategy_names(b).names(j) ||
+          InputLayout(request.strategy_input_sharding_names(a).names(j)) !=
+              InputLayout(request.strategy_input_sharding_names(b).names(j))) {
+        return absl::InvalidArgumentError("Different crosscut strategy domains");
+      }
+    }
+    anchor[a] = true;
+    request.set_s_follow(b, a);
+  }
+  std::string extra;
+  if (input >> extra) {
+    return absl::InvalidArgumentError("Unexpected trailing crosscut data");
+  }
+  // Existing followers already point directly to leaders. A star adds at
+  // most one hop. CP-SAT shares the root vector, JSON emits binary equalities.
+  for (NodeIdx i = 0; i < request.num_nodes(); ++i) {
+    const NodeIdx parent = request.s_follow(i);
+    if (parent >= 0 && request.s_follow(parent) >= 0) {
+      request.set_s_follow(i, request.s_follow(parent));
+    }
+  }
+  LOG(INFO) << "Applied " << count << " crosscut equalities";
+  return absl::OkStatus();
+}
 
 absl::StatusOr<AutoShardingSolverOutput> SolveWithOrtoolsArtifacts(
     const AutoShardingSolverRequest& request,
     const iopddl::Problem& problem, const AutoShardingSolverParams& params) {
   AutoShardingSolverParams seeded_params = params;
+  if (const auto workers = GetEnv("XLA_AUTO_SHARDING_CPSAT_WORKERS")) {
+    if (!absl::SimpleAtoi(*workers, &seeded_params.num_workers) ||
+        seeded_params.num_workers <= 0) {
+      return absl::InvalidArgumentError("Invalid XLA_AUTO_SHARDING_CPSAT_WORKERS");
+    }
+  }
+  // Match a wall-clock benchmark without changing the OpenXLA default.
+  if (EnvEnabled("XLA_AUTO_SHARDING_CPSAT_WALL_TIME")) {
+    seeded_params.deterministic_mode = false;
+  }
   if (const auto warm_start = GetEnv(
           "XLA_AUTO_SHARDING_ORTOOLS_WARM_START_SOLUTION")) {
     std::string solution_json;
@@ -679,23 +726,26 @@ absl::StatusOr<AutoShardingSolverOutput> SolveWithOrtoolsArtifacts(
     LOG(INFO) << "Using validated OR-Tools warm start from " << *warm_start;
   }
   const absl::Time start = absl::Now();
-  auto solution = FormulateAndSolveMIPFromSolverRequest(request, seeded_params);
+  const auto contest = ContestRequest(request, problem);
+  auto solution = FormulateAndSolveMIPFromSolverRequest(contest, seeded_params);
   const absl::Duration elapsed = absl::Now() - start;
   if (!solution.ok()) return solution.status();
-  const int64_t max_usage = RequestPeakUsage(request, solution->s_val);
+  const absl::Status validation = ValidateSolution(problem, solution->s_val);
+  if (!validation.ok()) return validation;
+  const int64_t max_usage = RequestPeakUsage(contest, solution->s_val);
   if (request.memory_budget() > 0 && max_usage > request.memory_budget()) {
     return absl::InternalError(absl::StrCat(
         "OR-Tools returned an over-budget plan: ", max_usage, " > ",
         request.memory_budget()));
   }
   const absl::Status artifact_status =
-      WriteOrtoolsArtifacts(request, problem, *solution, params, elapsed,
+      WriteOrtoolsArtifacts(request, problem, *solution, seeded_params, elapsed,
                             max_usage);
   if (!artifact_status.ok()) return artifact_status;
   auto exact_cost = iopddl::Evaluate(problem, solution->s_val);
   if (!exact_cost.ok()) return exact_cost.status();
   LOG(INFO) << "OR-Tools exact objective: " << *exact_cost;
-  LOG(INFO) << "OR-Tools modeled peak usage (including resharding): "
+  LOG(INFO) << "OR-Tools modeled peak live node usage: "
             << max_usage;
   return solution;
 }

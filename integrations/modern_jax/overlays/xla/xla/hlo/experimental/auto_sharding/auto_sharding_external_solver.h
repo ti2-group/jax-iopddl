@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_HLO_EXPERIMENTAL_AUTO_SHARDING_AUTO_SHARDING_EXTERNAL_SOLVER_H_
 #define XLA_HLO_EXPERIMENTAL_AUTO_SHARDING_AUTO_SHARDING_EXTERNAL_SOLVER_H_
 
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "xla/hlo/experimental/auto_sharding/auto_sharding.pb.h"
 #include "xla/hlo/experimental/auto_sharding/auto_sharding_solver.h"
@@ -23,6 +24,9 @@ limitations under the License.
 
 namespace xla {
 namespace spmd {
+
+// Apply optional equality stars to the original, fully priced request.
+absl::Status ApplyCrosscuts(const char* path, AutoShardingSolverRequest& request);
 
 // Solves an IOPDDL problem by invoking the schema-versioned external solver
 // configured in XLA_IOPDDL_SOLVER_PATH.

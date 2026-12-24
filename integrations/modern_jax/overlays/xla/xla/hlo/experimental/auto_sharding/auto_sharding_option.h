@@ -184,10 +184,6 @@ struct AutoShardingOption {
   // a simple replicated default.
   bool use_sharding_propagation_for_default_shardings = false;
 
-  // Whether or not to model the memory usage of intermediate tensors, if any,
-  // for resharding edges.
-  bool model_resharding_memory_costs = false;
-
   // Whether or not to generate strategies that model the windowed einsum (or
   // collective matmul) optimization
   // TODO(331684721,329508561): Generate windowed-einsum strategies by default

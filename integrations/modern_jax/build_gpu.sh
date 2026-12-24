@@ -42,15 +42,10 @@ fi
     "${bazel_args[@]}"
 )
 
-shopt -s nullglob
-jax_wheels=("${wheel_dir}"/jax-[0-9]*-py3-none-any.whl)
-shopt -u nullglob
-if (( ${#jax_wheels[@]} == 0 )); then
-  "${python_bin}" -m pip wheel --no-deps \
-    --wheel-dir "${wheel_dir}" "${work_dir}/jax"
-else
-  echo "Reusing Python JAX wheel: ${jax_wheels[0]}"
-fi
+# Rebuild the Python artifacts too. A matching version string alone does
+# not guarantee that the isolated compiler hook and API are current.
+"${python_bin}" -m pip wheel --no-deps --wheel-dir "${wheel_dir}" \
+  "${work_dir}/jax" "${repo_dir}"
 
 echo "CUDA wheels: ${wheel_dir}"
 echo "IOPDDL: ${work_dir}/iopddl-build/iopddl"

@@ -1,0 +1,87 @@
+diff --git a/xla/hlo/transforms/simplifiers/hlo_rematerialization.cc b/xla/hlo/transforms/simplifiers/hlo_rematerialization.cc
+index 7b86289db9..7f66c1d274 100644
+--- a/xla/hlo/transforms/simplifiers/hlo_rematerialization.cc
++++ b/xla/hlo/transforms/simplifiers/hlo_rematerialization.cc
+@@ -956,12 +956,15 @@ absl::Status MemoryUsageTracker::AddRematerializedInstruction(
+         }
+       }
+     }
++    // A multi-output producer may have outputs whose last use was
++    // already processed by CountFreedMemory. Only release live buffers,
++    // matching MemoryReducedIfRematerialized, before clearing their uses.
++    if (IsCurrentlyLive(old_buffer.id)) {
++      memory_usage_ -= AllocatedSize(old_buffer.id);
++    }
+     old_buffer.users = std::move(placed_users);
+     old_buffer.unfinished_user_count = 0;
+
+-    // Buffer is now dead.
+-    memory_usage_ -= AllocatedSize(old_buffer.id);
+-
+     Buffer& new_buffer =
+         RematerializeBuffer(old_buffer, remat_item, std::move(unplaced_users));
+
+diff --git a/xla/hlo/transforms/simplifiers/hlo_rematerialization_test.cc b/xla/hlo/transforms/simplifiers/hlo_rematerialization_test.cc
+index 61863ad0b2..521a44a49b 100644
+--- a/xla/hlo/transforms/simplifiers/hlo_rematerialization_test.cc
++++ b/xla/hlo/transforms/simplifiers/hlo_rematerialization_test.cc
+@@ -711,6 +711,59 @@ ENTRY %mycomp (param: f32[1]) -> f32[1024] {
+       ::testing::UnitTest::GetInstance()->current_test_info()->name());
+ }
+
++TEST_F(RecomputeAndCompressHloRematerializationTest,
++       RematTupleDoesNotReleaseDeadOutputTwice) {
++  const std::string& hlo_string = R"(
++HloModule fusion, is_scheduled=true
++
++%add_mul_comp {
++  %p0 = f32[] parameter(0)
++  %p1 = f32[] parameter(1)
++  %x = f32[1024]{0} broadcast(f32[] %p0), dimensions={}
++  %y = f32[1024]{0} broadcast(f32[] %p1), dimensions={}
++  %add = f32[1024] add(%x, %y)
++  %mul = f32[1024] multiply(%x, %y)
++  ROOT %out = (f32[1024], f32[1024]) tuple(%add, %mul)
++}
++
++ENTRY %entry {
++  %param.0 = f32[] parameter(0)
++  %param.1 = f32[] parameter(1)
++  %fus = (f32[1024]{0}, f32[1024]{0}) fusion(%param.0, %param.1), kind=kLoop,
++    calls=%add_mul_comp
++  %gte.1 = f32[1024]{0} get-tuple-element(%fus), index=0
++  %add = f32[1024]{0} add(f32[1024]{0} %gte.1, f32[1024]{0} %gte.1)
++  %broadcast.1 = f32[1024]{0} broadcast(f32[] %param.0), dimensions={}
++  %mul = f32[1024]{0} multiply(f32[1024]{0} %add, f32[1024]{0} %broadcast.1)
++  %gte.2 = f32[1024]{0} get-tuple-element(%fus), index=1
++  %sum = f32[1024] add(%mul, %gte.2)
++  %big = f32[4096] concatenate(%sum, %sum, %sum, %sum), dimensions={0}
++  ROOT %result = f32[1] slice(%big), slice={[0:1]}
++}
++)";
++
++  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
++  auto shape_size = [](const Shape& shape) { return ByteSizeOf(shape); };
++  HloCostAnalysis analysis(shape_size);
++  HloRematerialization::RematerializationSizes sizes;
++  HloRematerialization::RematerializationModeConfig mode(
++      /*recompute=*/true, /*compress=*/false, /*host_offload=*/false);
++  HloRematerialization::Options options(
++      analysis, mode, /*memory_limit_bytes=*/14 * 1024,
++      /*block_size_limit=*/1, /*block_rematerialization_factor=*/1,
++      /*min_remat_size=*/0, /*compact_shape_function=*/nullptr,
++      /*host_memory_offload_config=*/std::nullopt,
++      /*async_computation_parallelism=*/{},
++      HloRematerialization::RematAlgorithm::kAlwaysRemat);
++  HloRematerialization remat(options, sizes);
++  ASSERT_OK_AND_ASSIGN(bool changed, remat.Run(module.get()));
++  EXPECT_TRUE(changed);
++  // Output zero dies at add. Recomputing output one at mul cannot
++  // reduce the later, unavoidable peak of sum + big + the module output.
++  EXPECT_EQ(sizes.before_bytes, (1024 + 4096 + 1) * sizeof(float));
++  EXPECT_EQ(sizes.after_bytes, sizes.before_bytes);
++}
++
+ TEST_F(RecomputeAndCompressHloRematerializationTest, RematTupleShape) {
+   const std::string& hlo_string = R"(
+ HloModule fusion, is_scheduled=true

@@ -136,16 +136,6 @@ iopddl::Problem ConvertToProblem(const AutoShardingSolverRequest& request,
     CHECK_LT(v, request.s_len_size());
     CHECK_LT(edge_idx, request.resharding_costs_size());
     problem.edges.push_back({{u, v}});
-    if (request.enable_memory_edge_costs()) {
-      CHECK_LT(edge_idx, request.edge_intervals_size());
-      CHECK_LT(edge_idx, request.memory_edge_costs_size());
-      const auto& interval = request.edge_intervals(edge_idx);
-      if (interval.first() <= interval.second()) {
-        // Solver-request intervals are closed; IOPDDL intervals are half-open.
-        problem.edges.back().interval = {interval.first(),
-                                         interval.second() + 1};
-      }
-    }
     double min_cost = 0.0;
     for (int64_t i = 0; i < request.s_len(u); ++i) {
       for (int64_t j = 0; j < request.s_len(v); ++j) {
@@ -161,12 +151,7 @@ iopddl::Problem ConvertToProblem(const AutoShardingSolverRequest& request,
         CHECK_LT(k, request.resharding_costs(edge_idx).costs_size());
         const iopddl::Cost cost =
             ConvertCost(request.resharding_costs(edge_idx).costs(k) - min_cost);
-        iopddl::Usage usage = 0;
-        if (request.enable_memory_edge_costs()) {
-          CHECK_LT(k, request.memory_edge_costs(edge_idx).costs_size());
-          usage = ConvertCost(request.memory_edge_costs(edge_idx).costs(k));
-        }
-        problem.edges.back().strategies.push_back({cost, usage});
+        problem.edges.back().strategies.push_back({cost});
       }
     }
   }

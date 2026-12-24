@@ -157,6 +157,7 @@ class Optimizer:
         forks=8,
         seed=8,
         fused_int8=False,
+        crosscut_file=None,
     ):
         self.mesh = shape_of(mesh)
         if refine not in ("never", "warn", "auto", "always"):
@@ -185,6 +186,7 @@ class Optimizer:
         self.refine, self.solver, self.timeout = refine, solver, timeout
         self.forks, self.seed, self.fused_int8 = forks, seed, fused_int8
         self.cache_dir, self.dump_dir = cache_dir, dump_dir
+        self.crosscut_file = None if crosscut_file is None else Path(crosscut_file).resolve(strict=True)
         self._cache = _path(self._config, cache_dir)
         import jax
         from jax.sharding import Mesh, AxisType
@@ -224,6 +226,7 @@ class Optimizer:
                 "forks",
                 "seed",
                 "fused_int8",
+                "crosscut_file",
             )
         }
         settings["cost_model"] = "auto" if self._auto else self.cost_model
@@ -232,11 +235,15 @@ class Optimizer:
     def _options(self, model, directory):
         solver = _solver_binary(self.solver)
         env = model.environment()
+        if self.crosscut_file is not None:
+            env["XLA_AUTO_SHARDING_CROSSCUT_FILE"] = str(self.crosscut_file)
         if self.fused_int8:
             env["IOPDDL_INT8_SOLVER"] = solver
             solver = _solver_binary("jax-iopddl-int8")
         env.update(
             XLA_AUTO_SHARDING_SOLVER="iopddl",
+            # Older CUDA plugins still default to pair-dependent memory.
+            XLA_AUTO_SHARDING_MODEL_RESHARDING_MEMORY="0",
             XLA_IOPDDL_SOLVER_PATH=solver,
             XLA_IOPDDL_DUMP_DIR=str(directory),
             XLA_IOPDDL_TIMEOUT_SECONDS=str(self.timeout),

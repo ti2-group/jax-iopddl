@@ -39,7 +39,7 @@ runs:
       shell: bash
       run: |
         echo "prefix=bazel-v1-ubuntu24-x64-cp312-cuda${{ inputs.cuda }}-${{ inputs.wheel }}-" >> "$GITHUB_OUTPUT"
-        echo "revision=${{ hashFiles('integrations/modern_jax/versions.env', 'integrations/modern_jax/prepare_sources.sh', 'integrations/modern_jax/overlays/**', '.github/actions/native/build.sh', '.github/actions/native/action.yml') }}" >> "$GITHUB_OUTPUT"
+        echo "revision=${{ hashFiles('integrations/modern_jax/versions.env', 'integrations/modern_jax/prepare_sources.sh', 'integrations/modern_jax/*.patch', 'integrations/modern_jax/overlays/**', '.github/actions/native/build.sh', '.github/actions/native/action.yml') }}" >> "$GITHUB_OUTPUT"
     - id: restore
       if: inputs.resume != 'true'
       uses: actions/cache/restore@v5

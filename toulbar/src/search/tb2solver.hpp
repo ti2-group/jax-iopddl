@@ -511,7 +511,6 @@ public:
 
     Long getNbNodes() const FINAL { return nbNodes; }
     Long getNbBacktracks() const FINAL { return nbBacktracks; }
-    Cost getSearchLowerBound() const { return globalLowerBound - wcsp->getNegativeLb(); }
     set<int> getUnassignedVars() const;
     int numberOfUnassignedVariables() const; // faster than its WCSP linear-time counterpart, but it is valid only during search (otherwise returns -1)
     void updateVarHeuristic(); ///< \brief to be called if DAC order has been changed after preprocessing (initVarHeuristic call)

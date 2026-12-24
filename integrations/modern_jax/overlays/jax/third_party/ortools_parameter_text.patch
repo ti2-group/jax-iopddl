@@ -1,0 +1,6 @@
+--- a/ortools/linear_solver/proto_solver/proto_utils.h
++++ b/ortools/linear_solver/proto_solver/proto_utils.h
+@@ -81,2 +81,2 @@
+-  return ProtobufShortDebugString(parameters);
++  return ProtobufTextFormatPrintToStringForFlag(parameters);
+ }

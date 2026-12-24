@@ -268,6 +268,13 @@ absl::StatusOr<AutoShardingSolverOutput> SolveAndExtractSolution(
     LOG(WARNING) << "Solver timeout; no solution was produced";
     return absl::InternalError("Solver timed out.");
   }
+  // OR-Tools can also return extended response codes (e.g. invalid
+  // solver parameters). Never read solution_value() without an incumbent.
+  if (status != operations_research::MPSolver::OPTIMAL &&
+      status != operations_research::MPSolver::FEASIBLE) {
+    return absl::InternalError(absl::StrCat(
+        "CP-SAT returned no solution, MPSolver status ", static_cast<int>(status)));
+  }
   if (status != operations_research::MPSolver::OPTIMAL) {
     LOG(WARNING) << "Solver timeout; moving forward with a suboptimal solution";
   } else {
@@ -519,13 +526,13 @@ absl::StatusOr<AutoShardingSolverOutput> FormulateAndSolveMIPFromSolverRequest(
     const AutoShardingSolverParams& params) {
   const absl::Time start_time = absl::Now();
   const size_t num_edges = request.edges_size();
-  const int num_workers = 32;
+  const int num_workers = params.num_workers;
   // SAT or SCIP
 #ifdef PLATFORM_GOOGLE
   std::unique_ptr<MPSolver> solver(MPSolver::CreateSolver("SAT"));
 #else
   std::unique_ptr<MPSolver> solver(
-      std::make_unique<MPSolver>("", MPSolver::SCIP_MIXED_INTEGER_PROGRAMMING));
+      std::make_unique<MPSolver>("", MPSolver::SAT_INTEGER_PROGRAMMING));
 #endif
   CHECK(solver);
   solver->MutableObjective()->SetMinimization();
@@ -549,9 +556,9 @@ absl::StatusOr<AutoShardingSolverOutput> FormulateAndSolveMIPFromSolverRequest(
         solver->SetTimeLimit(params.solver_timeout);
       }
     }
-    solver->SetSolverSpecificParametersAsString(solver_parameter_str);
-  } else if (params.solver_timeout != absl::InfiniteDuration()) {
-    solver->SetTimeLimit(params.solver_timeout);
+    if (!solver->SetSolverSpecificParametersAsString(solver_parameter_str)) {
+      return absl::InvalidArgumentError("CP-SAT rejected solver parameters");
+    }
   }
   // Create variables
   std::vector<std::vector<MPVariable*>> s(request.num_nodes());
@@ -666,7 +673,8 @@ absl::StatusOr<AutoShardingSolverOutput> FormulateAndSolveMIPFromSolverRequest(
       }
     }
     if (all_infinity) {
-      LOG(FATAL) << "All of s[" << node_idx << "][*] have infinity costs";
+      return absl::FailedPreconditionError(
+          absl::StrCat("All strategies forbidden for node ", node_idx));
     }
   }
   for (EdgeIdx edge_idx = 0; edge_idx < num_edges; ++edge_idx) {
@@ -710,53 +718,18 @@ absl::StatusOr<AutoShardingSolverOutput> FormulateAndSolveMIPFromSolverRequest(
   // c.
   if (request.memory_budget() > 0) {
     std::vector<std::pair<int64_t, int64_t>> reduced_intervals_nodes;
-    std::vector<std::pair<int64_t, int64_t>> reduced_intervals_edges;
     absl::flat_hash_set<int64_t> reduced_times;
     std::vector<MPVariable*> group_node_vars;
-    std::vector<MPVariable*> group_edge_vars;
     std::optional<std::pair<int64_t, int64_t>> num_node_terms;
-    if (request.enable_memory_edge_costs()) {
-      CHECK_EQ(request.num_nodes(), request.node_intervals_size());
-      CHECK_EQ(request.edges_size(), request.edge_intervals_size());
-      CHECK_EQ(request.edges_size(), request.memory_edge_costs_size());
-      int64_t max_time = -1;
-      for (const auto& interval : request.node_intervals()) {
-        reduced_intervals_nodes.push_back(
-            {interval.first(), interval.second()});
-        if (interval.first() <= interval.second()) {
-          max_time = std::max(max_time, interval.second());
-        }
-      }
-      for (const auto& interval : request.edge_intervals()) {
-        reduced_intervals_edges.push_back(
-            {interval.first(), interval.second()});
-        if (interval.first() <= interval.second()) {
-          max_time = std::max(max_time, interval.second());
-        }
-      }
-      // Reducing node and edge terms independently is not sound: their sum
-      // can peak at a time that is noncritical for either component alone.
-      // Enforce every original live time for the pair-dependent model.
-      for (int64_t time = 0; time <= max_time; ++time) {
-        reduced_times.insert(time);
-      }
-    } else {
-      num_node_terms = ReduceMemoryTerms(
-          request, *solver, request.num_nodes(), request.node_intervals(),
-          request.memory_costs(), "node", s, reduced_intervals_nodes,
-          group_node_vars, reduced_times);
-    }
+    num_node_terms = ReduceMemoryTerms(
+        request, *solver, request.num_nodes(), request.node_intervals(),
+        request.memory_costs(), "node", s, reduced_intervals_nodes,
+        group_node_vars, reduced_times);
     absl::flat_hash_map<LivenessIdx, MPConstraint*> constraints;
     AddMemoryTerms(request, *solver, request.num_nodes(),
                    reduced_intervals_nodes, request.memory_costs(),
                    overbudget_var, reduced_times, s, group_node_vars,
                    constraints);
-    if (request.enable_memory_edge_costs()) {
-      AddMemoryTerms(request, *solver, request.edges_size(),
-                     reduced_intervals_edges, request.memory_edge_costs(),
-                     overbudget_var, reduced_times, e, group_edge_vars,
-                     constraints);
-    }
     if (overbudget_var && !params.minimize_departures) {
       solver->MutableObjective()->SetCoefficient(
           overbudget_var, *params.overbudget_coeff * request.memory_budget());
@@ -809,8 +782,12 @@ absl::StatusOr<AutoShardingSolverOutput> FormulateAndSolveMIPFromSolverRequest(
               -MPSolver::infinity(), 1,
               absl::StrCat("s[", alias.first, "][", p, "] + s[", alias.second,
                            "][", q, "] <= 1"));
-          constraint->SetCoefficient(s[alias.first][p], 1.0);
-          constraint->SetCoefficient(s[alias.second][q], 1.0);
+          // A crosscut can make both endpoints the same variable. Setting
+          // its coefficient twice would overwrite it and allow a forbidden pair.
+          MPVariable* left = s[alias.first][p];
+          MPVariable* right = s[alias.second][q];
+          constraint->SetCoefficient(left, 1.0);
+          constraint->SetCoefficient(right, left == right ? 2.0 : 1.0);
         }
       }
     }

@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/hlo/experimental/auto_sharding/auto_sharding.h"
 
 #include <algorithm>
+#include <fstream>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -2076,7 +2077,6 @@ CreateAutoShardingSolverRequestAndCallSolver(
   request.set_saltiplier(kSaltiplier);
   request.set_deterministic_mode(deterministic_mode);
   request.set_request_name(std::string(request_name));
-  request.set_enable_memory_edge_costs(option.model_resharding_memory_costs);
   const bool alias_aware_memory =
       NonnegativeEnvironmentDouble(
           "XLA_AUTO_SHARDING_ALIAS_AWARE_MEMORY", 1.0) > 0.0;
@@ -2135,18 +2135,15 @@ CreateAutoShardingSolverRequestAndCallSolver(
     raw_edge.set_second(edge.second);
     *request.add_edges() = raw_edge;
     AutoShardingSolverRequest_Costs rij;
-    AutoShardingSolverRequest_Costs mij;
     for (NodeStrategyIdx i = 0; i < edge_cost.n_; i++) {
       for (NodeStrategyIdx j = 0; j < edge_cost.m_; j++) {
         const double memory = normalized_edge_cost(i, j).memory_cost;
         rij.add_costs(WeightedReshardingCost(
             normalized_edge_cost(i, j).communication_cost, memory,
             resharding_cost_scale, materialization_ns_per_byte));
-        mij.add_costs(memory);
       }
     }
     request.mutable_resharding_costs()->Add(std::move(rij));
-    request.mutable_memory_edge_costs()->Add(std::move(mij));
   }
 
   const HloInstructionSequence& sequence =
@@ -2397,18 +2394,9 @@ CreateAutoShardingSolverRequestAndCallSolver(
     }
   }
 
-  // Serialize intervals
-  std::vector<absl::flat_hash_set<EdgeIdx>> node_to_edges(
-      strategy_groups.size());
-  EdgeIdx edge_idx = 0;
-  for (const auto& [edge, _] : cost_graph.edge_costs_) {
-    node_to_edges[edge.second].insert(edge_idx);
-    ++edge_idx;
-  }
   const absl::flat_hash_map<const HloValue*, HloLiveRange::LiveRangeBounds>&
       buffer_live_ranges = hlo_live_range.buffer_live_ranges();
   absl::flat_hash_map<NodeIdx, HloLiveRange::LiveRangeBounds> node_to_time_bound;
-  absl::flat_hash_map<EdgeIdx, HloLiveRange::LiveRangeBounds> edge_to_time_bound;
   for (const auto& [value, time_bound] : buffer_live_ranges) {
     const HloInstruction* instruction = value->instruction();
     const ShapeIndex& index = value->index();
@@ -2419,11 +2407,6 @@ CreateAutoShardingSolverRequestAndCallSolver(
         strategy_group->GetSubStrategyGroup(index)->node_idx;
     if (node_idx < 0) continue;
     node_to_time_bound[node_idx] = time_bound;
-    for (const EdgeIdx edge_idx : node_to_edges[node_idx]) {
-      // A resharded operand is materialized immediately before its consumer;
-      // it is not live for the lifetime of the consumer's output value.
-      edge_to_time_bound[edge_idx] = {time_bound.start, time_bound.start};
-    }
   }
   if (alias_aware_memory) {
     absl::flat_hash_map<NodeIdx, HloLiveRange::LiveRangeBounds>
@@ -2454,19 +2437,35 @@ CreateAutoShardingSolverRequestAndCallSolver(
     }
     *request.add_node_intervals() = std::move(interval);
   }
-  for (EdgeIdx edge_idx = 0; edge_idx < request.edges_size(); ++edge_idx) {
-    AutoShardingSolverRequest_Pair interval;
-    if (auto time_bound = edge_to_time_bound.find(edge_idx);
-        time_bound != edge_to_time_bound.end()) {
-      interval.set_first(time_bound->second.start);
-      interval.set_second(time_bound->second.end);
-    } else {
-      interval.set_first(std::numeric_limits<int64_t>::max());
-      interval.set_second(0);
+  // Optional sparse compute charges from the same calibrated pricing pass
+  // used by the external solvers. Reject stale or malformed table entries.
+  if (const char* path = std::getenv("XLA_AUTO_SHARDING_NODE_COST_FILE")) {
+    std::ifstream input(path);
+    int64_t count;
+    if (!(input >> count) || count <= 0) {
+      return absl::InvalidArgumentError("Missing or invalid node cost table");
     }
-    *request.add_edge_intervals() = std::move(interval);
+    for (int64_t k = 0; k < count; ++k) {
+      int node, strategy;
+      int64_t old_cost, new_cost;
+      if (!(input >> node >> strategy >> old_cost >> new_cost) ||
+          node < 0 || node >= request.num_nodes() || strategy < 0 ||
+          strategy >= request.s_len(node) || old_cost < 0 ||
+          new_cost < 0 || new_cost >= kInfinityCost ||
+          request.communication_costs(node).costs(strategy) != 0 ||
+          std::floor(request.computation_costs(node).costs(strategy)) != old_cost) {
+        return absl::InvalidArgumentError(absl::StrCat("Invalid node cost at row ", k));
+      }
+      request.mutable_computation_costs(node)->set_costs(strategy, new_cost);
+    }
+    std::string extra;
+    if (input >> extra) {
+      return absl::InvalidArgumentError("Unexpected trailing node costs");
+    }
   }
-
+  if (const char* path = std::getenv("XLA_AUTO_SHARDING_CROSSCUT_FILE")) {
+    TF_RETURN_IF_ERROR(ApplyCrosscuts(path, request));
+  }
   const auto converted_problem = ConvertToProblem(request);
   const char* backend_env = std::getenv("XLA_AUTO_SHARDING_SOLVER");
   const std::string backend = backend_env == nullptr ? "ortools" : backend_env;
@@ -4152,31 +4151,6 @@ absl::StatusOr<bool> AutoShardingImplementation::RunAutoSharding(
                       std::move(hlo_live_range_status));
   absl::flat_hash_map<const HloValue*, HloLiveRange::LiveRangeBounds>&
       buffer_live_ranges = hlo_live_range->buffer_live_ranges();
-
-  // Entry parameters are allocations owned by the caller.  XLA's executable
-  // memory accounting keeps those allocations resident for the entire call,
-  // even after their final logical HLO use.  HloLiveRange normally ends a
-  // parameter at that final use, which can let the auto-sharding solver place
-  // a large backend temporary later in the schedule and underpredict the
-  // actual device peak.  Match buffer assignment by keeping every array leaf
-  // defined by an entry parameter live through the end of the schedule.  The
-  // alias-aware solver memory model below still deduplicates donated
-  // input/output buffers.
-  int64_t resident_entry_parameter_values = 0;
-  for (auto& [hlo_value, live_range] : buffer_live_ranges) {
-    const HloInstruction* defining_instruction = hlo_value->instruction();
-    if (defining_instruction->parent() != entry_computation ||
-        defining_instruction->opcode() != HloOpcode::kParameter ||
-        (defining_instruction->shape().IsTuple() &&
-         hlo_value->index().empty())) {
-      continue;
-    }
-    live_range.start = 0;
-    live_range.end = hlo_live_range->schedule_end_time();
-    ++resident_entry_parameter_values;
-  }
-  LOG(INFO) << "Entry-parameter residency extended for "
-            << resident_entry_parameter_values << " HLO values";
 
   spmd::LivenessSet liveness_set(hlo_live_range->schedule_end_time() + 1);
   for (const auto& [hlo_value, live_range] : buffer_live_ranges) {

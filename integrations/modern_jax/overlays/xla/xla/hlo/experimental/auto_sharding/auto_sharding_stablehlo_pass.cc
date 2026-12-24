@@ -310,21 +310,6 @@ class AutoShardingWrapperPass
                           &option.device_mesh_beta)) {
       return signalPassFailure();
     }
-    // Resharding can require a pair-dependent temporary buffer which is not
-    // included in a node strategy's memory cost. Model it by default; keep
-    // the legacy node-only model available as an explicit ablation.
-    option.model_resharding_memory_costs = true;
-    if (const char* value = std::getenv(
-            "XLA_AUTO_SHARDING_MODEL_RESHARDING_MEMORY")) {
-      if (value[0] == '0' && value[1] == '\0') {
-        option.model_resharding_memory_costs = false;
-      } else if (!(value[0] == '1' && value[1] == '\0')) {
-        LOG(ERROR)
-            << "Invalid XLA_AUTO_SHARDING_MODEL_RESHARDING_MEMORY: "
-            << value << " (expected 0 or 1)";
-        return signalPassFailure();
-      }
-    }
     // Enumerate layouts that map several physical mesh axes to one tensor
     // dimension. These are essential for batch-one convolution models: the
     // fast plan can shard channels over the full mesh instead of wasting one

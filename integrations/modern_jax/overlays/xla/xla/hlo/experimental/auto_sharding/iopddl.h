@@ -59,7 +59,6 @@ struct Node {
 struct Edge {
   using Nodes = std::vector<NodeIdx>;
   Nodes nodes;
-  Interval interval = {0, 0};
   std::vector<Strategy> strategies;
   bool operator==(const Edge& other) const;
 };

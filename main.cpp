@@ -1,7 +1,6 @@
 #include <iostream>
 #include <fstream>
 #include <filesystem>
-#include <iomanip>
 #include <string>
 #include <stdexcept>
 #include <algorithm>
@@ -12,10 +11,9 @@
 #include <numeric>
 #include <mutex>
 #include "toulbar2lib.hpp"
-#include "search/tb2solver.hpp"
-#include "utils/tb2btlist.hpp"
 #include <unistd.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #include <atomic>
 #include "sysinfo.h"
 #include <cstdio>
@@ -26,7 +24,11 @@
 #include <execution>
 #include <cmath>
 #include <unordered_set>
-#include <system_error>
+#include <iomanip>
+#include <new>
+
+static constexpr int64_t TOP_LIMIT = 100000000000000000LL;
+static constexpr int EXACT_RETURN_MARGIN_SECONDS = 5;
 
 #ifdef __linux__
 #include <sys/prctl.h>
@@ -36,26 +38,6 @@
 #include <chrono>
 
 #endif
-
-namespace {
-
-constexpr int64_t kTopCost = 100000000000000000LL;
-
-std::string int128_to_string(__int128_t value) {
-  if (value == 0) return "0";
-  bool negative = value < 0;
-  if (negative) value = -value;
-  std::string result;
-  while (value > 0) {
-    result.push_back(static_cast<char>('0' + value % 10));
-    value /= 10;
-  }
-  if (negative) result.push_back('-');
-  std::reverse(result.begin(), result.end());
-  return result;
-}
-
-}  // namespace
 
 std::ostream &operator<<(std::ostream &os, __int128_t value) {
   if (value == 0)
@@ -305,6 +287,7 @@ Edge_Cost extract_edge_costs(const std::string &json_string) {
 }
 
 struct Problem {
+  std::vector<int64_t> initial_solution;
   int64_t usage_limit = 0;
   int64_t intervals_min = std::numeric_limits<int64_t>::max();
   int64_t intervals_max = std::numeric_limits<int64_t>::min();
@@ -312,16 +295,9 @@ struct Problem {
   Node_Cost node_costs;
   std::vector<int64_t> usages;
   std::vector<int64_t> edges;
-  std::vector<int64_t> edge_intervals;
-  std::vector<int64_t> edge_usages;
   Edge_Cost edge_costs;
   std::vector<std::pair<int64_t, int64_t>> forward_edges;
   std::vector<std::pair<int64_t, int64_t>> inverted_edges;
-  // Optional feasible incumbent supplied by the compiler.  It is a solver
-  // warm start only: every strategy remains selectable and the ordinary
-  // modeled objective decides the returned plan.
-  std::vector<int> initial_solution;
-  std::vector<int> diagnostic_solution;
 
   Problem() {
     const int64_t reserved_size = 1024 * 16;
@@ -330,8 +306,6 @@ struct Problem {
     node_costs.strategies.reserve(reserved_size);
     usages.reserve(reserved_size);
     edges.reserve(reserved_size);
-    edge_intervals.reserve(reserved_size);
-    edge_usages.reserve(reserved_size);
     edge_costs.ranges.reserve(reserved_size);
     edge_costs.strategies_combinations.reserve(reserved_size);
     inverted_edges.reserve(reserved_size);
@@ -373,15 +347,6 @@ void verify_problem(const Problem &problem) {
   if (int64_t(problem.edges.size()) != (int64_t(problem.edge_costs.ranges.size()) - 1) * 2) {
     throw std::runtime_error(
         "Error: number of edges must correspond to the number of its costs.");
-  }
-  if (problem.edge_intervals.size() != problem.edges.size()) {
-    throw std::runtime_error(
-        "Error: number of edge intervals must correspond to the edges.");
-  }
-  if (problem.edge_usages.size() !=
-      problem.edge_costs.strategies_combinations.size()) {
-    throw std::runtime_error(
-        "Error: size of edge costs and edge usages must be the same.");
   }
   const auto num_nodes = int64_t(problem.intervals.size() / 2);
   for (auto val: problem.edges) {
@@ -426,18 +391,14 @@ Problem get_problem_from_path(const std::string &path) {
           throw std::runtime_error(
               "Error: intervals must be pairs of numbers like [2, 3].");
         }
+        problem.intervals = coordinate_compress(problem.intervals);
+        for (const auto val: problem.intervals) {
+          problem.intervals_min = std::min(problem.intervals_min, val);
+          problem.intervals_max = std::max(problem.intervals_max, val);
+        }
       }
 #pragma omp section
       problem.usages = extract_flatten_vector(content, "usages");
-#pragma omp section
-      if (content.find("\"edge_intervals\":[") != std::string::npos) {
-        problem.edge_intervals =
-            extract_flatten_vector(content, "edge_intervals");
-      }
-#pragma omp section
-      if (content.find("\"edge_usages\":[") != std::string::npos) {
-        problem.edge_usages = extract_flatten_vector(content, "edge_usages");
-      }
 #pragma omp section
       {
         problem.edges = extract_flatten_vector(content, "nodes");
@@ -480,54 +441,7 @@ Problem get_problem_from_path(const std::string &path) {
       }
 #pragma omp section
       problem.usage_limit = extract_usage_limit(content);
-#pragma omp section
-      if (content.find("\"initial_solution\":[") != std::string::npos) {
-        const std::vector<int64_t> parsed =
-            extract_flatten_vector(content, "initial_solution");
-        problem.initial_solution.assign(parsed.begin(), parsed.end());
-      }
-#pragma omp section
-      if (content.find("\"diagnostic_solution\":[") != std::string::npos) {
-        const auto parsed = extract_flatten_vector(content, "diagnostic_solution");
-        problem.diagnostic_solution.assign(parsed.begin(), parsed.end());
-      }
     }
-  }
-  // Older problem files do not contain resharding-buffer memory. Preserve
-  // their node-only semantics with zero-sized, empty-lived edge terms.
-  if (problem.edge_intervals.empty()) {
-    problem.edge_intervals.assign(problem.edges.size(), 0);
-  }
-  if (problem.edge_usages.empty()) {
-    problem.edge_usages.assign(
-        problem.edge_costs.strategies_combinations.size(), 0);
-  }
-  if (problem.edge_intervals.size() % 2 != 0) {
-    throw std::runtime_error("Error: edge intervals must be pairs.");
-  }
-  // Nodes and edges must use one common compressed time axis.
-  std::vector<int64_t> endpoints = problem.intervals;
-  endpoints.insert(endpoints.end(), problem.edge_intervals.begin(),
-                   problem.edge_intervals.end());
-  std::sort(endpoints.begin(), endpoints.end());
-  endpoints.erase(std::unique(endpoints.begin(), endpoints.end()),
-                  endpoints.end());
-  auto compress_endpoint = [&](int64_t value) {
-    return static_cast<int64_t>(
-        std::lower_bound(endpoints.begin(), endpoints.end(), value) -
-        endpoints.begin());
-  };
-  for (int64_t &value : problem.intervals) value = compress_endpoint(value);
-  for (int64_t &value : problem.edge_intervals) {
-    value = compress_endpoint(value);
-  }
-  for (const int64_t value : problem.intervals) {
-    problem.intervals_min = std::min(problem.intervals_min, value);
-    problem.intervals_max = std::max(problem.intervals_max, value);
-  }
-  for (const int64_t value : problem.edge_intervals) {
-    problem.intervals_min = std::min(problem.intervals_min, value);
-    problem.intervals_max = std::max(problem.intervals_max, value);
   }
   for (int64_t i = 0; i < int64_t(problem.node_costs.ranges.size()) - 1; ++i) {
     const int64_t b = problem.node_costs.ranges[i];
@@ -541,25 +455,8 @@ Problem get_problem_from_path(const std::string &path) {
     }
   }
   verify_problem(problem);
-
-  for (const auto *assignment : {&problem.initial_solution, &problem.diagnostic_solution}) {
-    if (assignment->empty()) {
-      continue;
-    }
-    const size_t num_nodes = problem.node_costs.ranges.size() - 1;
-    if (assignment->size() != num_nodes) {
-      throw std::runtime_error(
-          "Error: reference assignment must contain one strategy per node.");
-    }
-    for (size_t node = 0; node < num_nodes; ++node) {
-      const int64_t strategy_count =
-          problem.node_costs.ranges[node + 1] -
-          problem.node_costs.ranges[node];
-      if ((*assignment)[node] < 0 || (*assignment)[node] >= strategy_count) {
-        throw std::runtime_error(
-            "Error: reference assignment contains an invalid strategy index.");
-      }
-    }
+  if (content.find("\"initial_solution\":[") != std::string::npos) {
+    problem.initial_solution = extract_flatten_vector(content, "initial_solution");
   }
 
   return problem;
@@ -599,22 +496,11 @@ inline int64_t get_edge_cost(const Problem &problem, const std::vector<int> &sol
   return problem.edge_costs.strategies_combinations[strategies_begin + offset];
 }
 
-inline int64_t get_edge_usage(const Problem &problem,
-                              const std::vector<int> &solution,
-                              const int64_t i) {
-  const int64_t e1 = problem.edges[i];
-  const int64_t e2 = problem.edges[i + 1];
-  const int64_t cols =
-      problem.node_costs.ranges[e2 + 1] - problem.node_costs.ranges[e2];
-  const int64_t offset = solution[e1] * cols + solution[e2];
-  const int64_t strategies_begin = problem.edge_costs.ranges[i / 2];
-  return problem.edge_usages[strategies_begin + offset];
-}
-
 struct Eval_Result {
   std::vector<int64_t> usage_at_time;
   int64_t max_usage_at_time;
   __int128_t cost;
+  int64_t hard_violations;
 };
 
 Eval_Result eval_solution(const Problem &problem, const std::vector<int> &solution) {
@@ -623,11 +509,14 @@ Eval_Result eval_solution(const Problem &problem, const std::vector<int> &soluti
         "Error: number of solutions is wrong!");
   }
   __int128_t costs_nodes = 0;
+  int64_t hard_violations = 0;
   std::vector<int64_t> usage_at_time(problem.intervals_max);
 
   for (int64_t i = 0; i < int64_t(solution.size()); ++i) {
     const int64_t idx_strategy = problem.node_costs.ranges[i] + solution[i];
-    costs_nodes += problem.node_costs.strategies[idx_strategy];
+    const int64_t node_cost = problem.node_costs.strategies[idx_strategy];
+    costs_nodes += node_cost;
+    hard_violations += node_cost >= TOP_LIMIT;
     for (int64_t j = problem.intervals[i * 2]; j < problem.intervals[i * 2 + 1]; ++j) {
       usage_at_time[j] += problem.usages[idx_strategy];
     }
@@ -636,18 +525,12 @@ Eval_Result eval_solution(const Problem &problem, const std::vector<int> &soluti
   __int128_t costs_edges = 0;
 
   for (int64_t i = 0; i < problem.edges.size(); i += 2) {
-    costs_edges += get_edge_cost(problem, solution, i);
-    const int64_t edge_usage = get_edge_usage(problem, solution, i);
-    for (int64_t j = problem.edge_intervals[i];
-         j < problem.edge_intervals[i + 1]; ++j) {
-      usage_at_time[j] += edge_usage;
-    }
+    const int64_t edge_cost = get_edge_cost(problem, solution, i);
+    costs_edges += edge_cost;
+    hard_violations += edge_cost >= TOP_LIMIT;
   }
 
-  max_usage_at_time =
-      *std::max_element(begin(usage_at_time), end(usage_at_time));
-
-  return {usage_at_time, max_usage_at_time, costs_nodes + costs_edges};
+  return {usage_at_time, max_usage_at_time, costs_nodes + costs_edges, hard_violations};
 }
 
 struct Option_Helper {
@@ -678,6 +561,14 @@ struct Greedy_Result {
   std::vector<int> chosen_strategies;
   Eval_Result eval_result;
 };
+
+inline bool is_hard_valid(const Greedy_Result &gr) {
+  return !gr.chosen_strategies.empty() && gr.eval_result.hard_violations == 0;
+}
+
+inline bool is_feasible(const Problem &problem, const Greedy_Result &gr) {
+  return is_hard_valid(gr) && gr.eval_result.max_usage_at_time <= problem.usage_limit;
+}
 
 class Xoroshiro128Plus {
   uint64_t state[2]{};
@@ -761,62 +652,34 @@ compute_option_cost(const Problem &problem, const Option_Helper &option_helper, 
   return current_option_cost;
 }
 
-inline int64_t edge_usage_for_options(const Problem &problem,
-                                      int64_t edge_position,
-                                      int left_option, int right_option) {
-  const int64_t right = problem.edges[edge_position + 1];
-  const int64_t cols = problem.node_costs.ranges[right + 1] -
-                       problem.node_costs.ranges[right];
-  const int64_t begin = problem.edge_costs.ranges[edge_position / 2];
-  return problem.edge_usages[begin + left_option * cols + right_option];
-}
+inline int64_t
+compute_option_hard_violations(const Problem &problem, const Option_Helper &option_helper,
+                               const Greedy_Result &gr, const int64_t node, const int64_t b,
+                               const int current_option) {
+  int64_t hard = problem.node_costs.strategies[b + current_option] >= TOP_LIMIT;
 
-void apply_option_usage_delta(const Problem &problem,
-                              const Option_Helper &option_helper,
-                              const std::vector<int> &solution, int64_t node,
-                              int old_option, int new_option,
-                              std::vector<int64_t> &usage_at_time,
-                              int direction = 1) {
-  const int64_t node_begin = problem.node_costs.ranges[node];
-  const int64_t node_delta = direction *
-      (problem.usages[node_begin + new_option] -
-       problem.usages[node_begin + old_option]);
-  for (int64_t time = problem.intervals[node * 2];
-       time < problem.intervals[node * 2 + 1]; ++time) {
-    usage_at_time[time] += node_delta;
-  }
   if (option_helper.start_pos_nodes_edges[node].second != -1) {
     for (int64_t i = option_helper.start_pos_nodes_edges[node].first;
          i <= option_helper.start_pos_nodes_edges[node].second; ++i) {
-      const int64_t edge_position = problem.forward_edges[i].second;
-      const int64_t right = problem.edges[edge_position + 1];
-      const int64_t old_usage = edge_usage_for_options(
-          problem, edge_position, old_option, solution[right]);
-      const int64_t new_usage = edge_usage_for_options(
-          problem, edge_position, new_option, solution[right]);
-      const int64_t delta = direction * (new_usage - old_usage);
-      for (int64_t time = problem.edge_intervals[edge_position];
-           time < problem.edge_intervals[edge_position + 1]; ++time) {
-        usage_at_time[time] += delta;
-      }
+      const int64_t e2 = problem.edges[problem.forward_edges[i].second + 1];
+      const int64_t cols = problem.node_costs.ranges[e2 + 1] - problem.node_costs.ranges[e2];
+      const int64_t offset = current_option * cols + gr.chosen_strategies[e2];
+      const int64_t strategies_begin = problem.edge_costs.ranges[problem.forward_edges[i].second / 2];
+      hard += problem.edge_costs.strategies_combinations[strategies_begin + offset] >= TOP_LIMIT;
     }
   }
   if (option_helper.start_pos_nodes_inverted_edges[node].second != -1) {
     for (int64_t i = option_helper.start_pos_nodes_inverted_edges[node].first;
          i <= option_helper.start_pos_nodes_inverted_edges[node].second; ++i) {
-      const int64_t edge_position = problem.inverted_edges[i].second;
-      const int64_t left = problem.edges[edge_position];
-      const int64_t old_usage = edge_usage_for_options(
-          problem, edge_position, solution[left], old_option);
-      const int64_t new_usage = edge_usage_for_options(
-          problem, edge_position, solution[left], new_option);
-      const int64_t delta = direction * (new_usage - old_usage);
-      for (int64_t time = problem.edge_intervals[edge_position];
-           time < problem.edge_intervals[edge_position + 1]; ++time) {
-        usage_at_time[time] += delta;
-      }
+      const int64_t e1 = problem.edges[problem.inverted_edges[i].second];
+      const int64_t e2 = problem.edges[problem.inverted_edges[i].second + 1];
+      const int64_t cols = problem.node_costs.ranges[e2 + 1] - problem.node_costs.ranges[e2];
+      const int64_t offset = gr.chosen_strategies[e1] * cols + current_option;
+      const int64_t strategies_begin = problem.edge_costs.ranges[problem.inverted_edges[i].second / 2];
+      hard += problem.edge_costs.strategies_combinations[strategies_begin + offset] >= TOP_LIMIT;
     }
   }
+  return hard;
 }
 
 inline bool tune_node(const Problem &problem, const Option_Helper &option_helper, Greedy_Result &gr, int64_t node,
@@ -828,20 +691,15 @@ inline bool tune_node(const Problem &problem, const Option_Helper &option_helper
   if (num_options <= 1)
     return false;
   const int current_option = gr.chosen_strategies[node];
+  const int64_t max_usage_in_range = *std::max_element(
+      begin(gr.eval_result.usage_at_time) + problem.intervals[node * 2],
+      begin(gr.eval_result.usage_at_time) + problem.intervals[node * 2 + 1]);
+  const int64_t allowed_max_usage_of_node =
+      problem.usage_limit - max_usage_in_range + problem.usages[b + current_option];
   valid_options.clear();
 
   for (int i = 0; i < num_options; ++i) {
-    if (i == current_option) continue;
-    apply_option_usage_delta(problem, option_helper, gr.chosen_strategies,
-                             node, current_option, i,
-                             gr.eval_result.usage_at_time);
-    const int64_t candidate_peak = *std::max_element(
-        gr.eval_result.usage_at_time.begin(),
-        gr.eval_result.usage_at_time.end());
-    apply_option_usage_delta(problem, option_helper, gr.chosen_strategies,
-                             node, current_option, i,
-                             gr.eval_result.usage_at_time, -1);
-    if (candidate_peak <= problem.usage_limit) {
+    if (i != current_option && problem.usages[b + i] <= allowed_max_usage_of_node) {
       valid_options.push_back(i);
     }
   }
@@ -851,6 +709,8 @@ inline bool tune_node(const Problem &problem, const Option_Helper &option_helper
   }
 
   __int128_t current_option_cost = compute_option_cost(problem, option_helper, gr, node, b, current_option);
+  const int64_t current_hard = compute_option_hard_violations(
+      problem, option_helper, gr, node, b, current_option);
 
   options_costs.clear();
   sample.clear();
@@ -886,11 +746,15 @@ inline bool tune_node(const Problem &problem, const Option_Helper &option_helper
   }
 
   int new_option = valid_options[sample[idx_sample]];
-  apply_option_usage_delta(problem, option_helper, gr.chosen_strategies, node,
-                           current_option, new_option,
-                           gr.eval_result.usage_at_time);
+  const int64_t new_hard = compute_option_hard_violations(
+      problem, option_helper, gr, node, b, new_option);
   gr.chosen_strategies[node] = new_option;
   gr.eval_result.cost += options_costs[sample[idx_sample]];
+  gr.eval_result.hard_violations += new_hard - current_hard;
+  int64_t usages_diff = problem.usages[b + new_option] - problem.usages[b + current_option];
+  for (int64_t j = problem.intervals[node * 2]; j < problem.intervals[node * 2 + 1]; ++j) {
+    gr.eval_result.usage_at_time[j] += usages_diff;
+  }
   return true;
 }
 
@@ -936,51 +800,7 @@ greedy_optimize(const Problem &problem, const std::vector<int> &v, const Eval_Re
 
 Greedy_Result get_min_resource_solution(const Problem &problem) {
   std::vector<int> mrs = min_ressource_solution(problem);
-  Eval_Result evaluation = eval_solution(problem, mrs);
-  if (evaluation.max_usage_at_time <= problem.usage_limit) {
-    return {mrs, std::move(evaluation)};
-  }
-  // Node-wise minima need not minimize memory once a reshard buffer depends
-  // on both endpoint choices. Coordinate descent supplies a deterministic,
-  // edge-aware feasible seed for the existing parallel search.
-  Option_Helper option_helper(problem);
-  bool improved = true;
-  while (improved && evaluation.max_usage_at_time > problem.usage_limit) {
-    improved = false;
-    for (int64_t node = 0; node + 1 < problem.node_costs.ranges.size();
-         ++node) {
-      const int old_option = mrs[node];
-      int best_option = old_option;
-      int64_t best_peak = evaluation.max_usage_at_time;
-      const int64_t count = problem.node_costs.ranges[node + 1] -
-                            problem.node_costs.ranges[node];
-      for (int option = 0; option < count; ++option) {
-        if (option == old_option) continue;
-        apply_option_usage_delta(problem, option_helper, mrs, node,
-                                 old_option, option,
-                                 evaluation.usage_at_time);
-        const int64_t peak = *std::max_element(
-            evaluation.usage_at_time.begin(), evaluation.usage_at_time.end());
-        apply_option_usage_delta(problem, option_helper, mrs, node,
-                                 old_option, option,
-                                 evaluation.usage_at_time, -1);
-        if (peak < best_peak) {
-          best_peak = peak;
-          best_option = option;
-        }
-      }
-      if (best_option != old_option) {
-        apply_option_usage_delta(problem, option_helper, mrs, node,
-                                 old_option, best_option,
-                                 evaluation.usage_at_time);
-        mrs[node] = best_option;
-        evaluation.max_usage_at_time = best_peak;
-        improved = true;
-      }
-    }
-  }
-  evaluation = eval_solution(problem, mrs);
-  return {mrs, std::move(evaluation)};
+  return {mrs, eval_solution(problem, mrs)};
 }
 
 static std::atomic<bool> stop_print = false;
@@ -988,87 +808,60 @@ static std::atomic<bool> stop_greedy = false;
 static std::mutex best_solution_mutex;
 static Greedy_Result best_solution;
 static std::atomic<int> best_pid = -1;
+static std::atomic<int64_t> *shared_best_cost = nullptr;
 static __int128_t previous_best_solution_cost = std::numeric_limits<__int128_t>::max();
-static std::string solution_output_path;
-static int solution_seed = 1;
-static int solution_num_forks = 8;
-static int solution_wcsp_timeout_seconds = 12;
-static double solution_total_timeout_seconds = 60.0;
+static std::mutex trace_mutex;
+static std::string active_method = "node";
 
-bool write_solution_file(const Greedy_Result &solution, const std::string &status,
-                         bool proven_optimal, double elapsed_seconds) {
-  if (solution_output_path.empty()) {
-    return true;
-  }
+struct WCSP_result;
+void trace_result(const std::string &method, int worker, int iteration, const Problem &problem,
+                  const WCSP_result &result);
 
-  // Writes are serialized by best_solution_mutex or run before worker startup.
-  static std::string incumbent_cost;
-  static double first_published = 0;
-  const auto current_cost = int128_to_string(solution.eval_result.cost);
-  if (current_cost != incumbent_cost) {
-    incumbent_cost = current_cost;
-    first_published = std::max(0.0, elapsed_seconds);
-  }
-  const std::filesystem::path output_path(solution_output_path);
-  const std::filesystem::path temporary_path =
-      output_path.string() + ".tmp." + std::to_string(static_cast<long long>(getpid()));
-  std::ofstream output(temporary_path, std::ios::out | std::ios::trunc);
-  if (!output.is_open()) {
-    std::cerr << "Error: Unable to open solution output " << temporary_path << std::endl;
-    return false;
-  }
+static_assert(std::atomic<int64_t>::is_always_lock_free,
+              "The process-shared incumbent cost must be lock-free");
 
-  const char *configured_cost_model = std::getenv("XLA_AUTO_SHARDING_COST_MODEL");
-  const std::string cost_model = configured_cost_model != nullptr &&
-                                         std::string(configured_cost_model) == "calibrated"
-                                     ? "calibrated"
-                                     : "legacy";
-  output << "{\n"
-         << "  \"schema_version\": 2,\n"
-         << "  \"status\": \"" << status << "\",\n"
-         << "  \"cost_model\": \"" << cost_model << "\",\n"
-         << "  \"objective\": \"" << int128_to_string(solution.eval_result.cost) << "\",\n"
-         << "  \"proven_optimal\": " << (proven_optimal ? "true" : "false") << ",\n"
-         << "  \"elapsed_seconds\": " << std::fixed << std::setprecision(6)
-         << std::max(0.0, elapsed_seconds) << ",\n"
-         << "  \"time_to_best_seconds\": " << first_published << ",\n"
-         << "  \"seed\": " << solution_seed << ",\n"
-         << "  \"num_forks\": " << solution_num_forks << ",\n"
-         << "  \"usage_intervals\": " << std::max(solution_num_forks - 1, 7) << ",\n"
-         << "  \"wcsp_timeout_seconds\": " << solution_wcsp_timeout_seconds << ",\n"
-         << "  \"total_timeout_seconds\": " << solution_total_timeout_seconds << ",\n"
-         << "  \"max_usage\": " << solution.eval_result.max_usage_at_time << ",\n"
-         << "  \"strategies\": [";
-  for (size_t i = 0; i < solution.chosen_strategies.size(); ++i) {
-    if (i != 0) output << ", ";
-    output << solution.chosen_strategies[i];
-  }
-  output << "]\n}\n";
-  output.close();
-  if (!output) {
-    std::cerr << "Error: Failed to write solution output " << temporary_path << std::endl;
-    return false;
-  }
+int64_t shared_cost_value(__int128_t cost) {
+  if (cost > std::numeric_limits<int64_t>::max()) return std::numeric_limits<int64_t>::max();
+  if (cost < std::numeric_limits<int64_t>::min()) return std::numeric_limits<int64_t>::min();
+  return static_cast<int64_t>(cost);
+}
 
-  std::error_code error;
-  std::filesystem::rename(temporary_path, output_path, error);
-  if (error) {
-    std::cerr << "Error: Unable to publish solution output " << output_path
-              << ": " << error.message() << std::endl;
-    std::filesystem::remove(temporary_path, error);
-    return false;
-  }
-  return true;
+void initialize_shared_best_cost(__int128_t cost) {
+  void *memory = mmap(nullptr, sizeof(std::atomic<int64_t>), PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (memory == MAP_FAILED) throw std::runtime_error("Cannot allocate shared incumbent cost");
+  shared_best_cost = new(memory) std::atomic<int64_t>(shared_cost_value(cost));
+}
+
+void publish_shared_best_cost(__int128_t cost) {
+  if (shared_best_cost == nullptr) return;
+  const int64_t value = shared_cost_value(cost);
+  int64_t current = shared_best_cost->load(std::memory_order_relaxed);
+  while (value < current
+         && !shared_best_cost->compare_exchange_weak(current, value,
+                                                     std::memory_order_release,
+                                                     std::memory_order_relaxed)) {}
+}
+
+__int128_t live_best_cost() {
+  if (shared_best_cost != nullptr)
+    return shared_best_cost->load(std::memory_order_acquire);
+  std::lock_guard<std::mutex> lock(best_solution_mutex);
+  return best_solution.eval_result.cost;
 }
 
 void update_best(const Problem &problem, const Greedy_Result &gr, const int pid) {
-  if (!gr.chosen_strategies.empty() && gr.eval_result.max_usage_at_time <= problem.usage_limit) {
+  if (is_feasible(problem, gr)) {
+    Greedy_Result verified = gr;
+    verified.eval_result = eval_solution(problem, gr.chosen_strategies);
+    if (!is_feasible(problem, verified)) return;
+    publish_shared_best_cost(verified.eval_result.cost);
     best_solution_mutex.lock();
-    if (gr.eval_result.cost <= best_solution.eval_result.cost && !stop_greedy && pid != -1) {
+    if (verified.eval_result.cost <= best_solution.eval_result.cost && !stop_greedy && pid != -1) {
       stop_greedy = true;
     }
-    if (gr.eval_result.cost < best_solution.eval_result.cost) {
-      best_solution = gr;
+    if (verified.eval_result.cost < best_solution.eval_result.cost) {
+      best_solution = std::move(verified);
       best_pid = pid;
     }
     best_solution_mutex.unlock();
@@ -1082,10 +875,9 @@ run_greedy(const Problem &problem, const Greedy_Result &start_gr, const Option_H
   const double tic = omp_get_wtime();
   int64_t _seed =
       seed ^ Xoroshiro128Plus(seed).rand_int(std::numeric_limits<int>::lowest(), std::numeric_limits<int>::max());
-  __int128_t best = start_gr.eval_result.cost;
-  if (start_gr.eval_result.max_usage_at_time <= problem.usage_limit) {
-    best = std::numeric_limits<__int128_t>::max();
-  }
+  __int128_t best = is_feasible(problem, start_gr)
+                        ? start_gr.eval_result.cost
+                        : std::numeric_limits<__int128_t>::max();
   std::mutex m;
   Greedy_Result gr_best = start_gr;
 
@@ -1139,7 +931,7 @@ run_greedy(const Problem &problem, const Greedy_Result &start_gr, const Option_H
     }
     if (gr.eval_result.cost < best) {
       m.lock();
-      if (gr.eval_result.cost < best && (gr.eval_result.max_usage_at_time <= problem.usage_limit)) {
+      if (gr.eval_result.cost < best && is_feasible(problem, gr)) {
         best = gr.eval_result.cost;
         gr_best = gr;
         if (verbose) {
@@ -1152,9 +944,12 @@ run_greedy(const Problem &problem, const Greedy_Result &start_gr, const Option_H
       m.lock();
       best_solution_mutex.lock();
 
-      if (!gr.chosen_strategies.empty() && gr.eval_result.max_usage_at_time <= problem.usage_limit) {
-        if (gr.eval_result.cost < best_solution.eval_result.cost) {
-          best_solution = gr;
+      if (is_feasible(problem, gr)) {
+        Greedy_Result verified = gr;
+        verified.eval_result = eval_solution(problem, gr.chosen_strategies);
+        if (is_feasible(problem, verified)
+            && verified.eval_result.cost < best_solution.eval_result.cost) {
+          best_solution = std::move(verified);
           best_pid = -1;
         }
       } else if (best_solution.eval_result.cost < gr_best.eval_result.cost) {
@@ -1234,9 +1029,28 @@ bool robust_read(int fd, void *buffer, size_t bytesToRead) {
 struct WCSP_result {
   int broken = -1;
   Greedy_Result gr;
+  double cfn_seconds = 0;
+  double dual_bound = -1.0;
+  double toulbar_primal_bound = -1.0;
+  double toulbar_dual_bound = -1.0;
+  int exact_fallback = 0;
+  int solver_budget = -1;
+  int base_solver_budget = -1;
+  int quorum_released = 0;
+  int continued_slices = 0;
 
   [[nodiscard]] bool serialize(int fd) const {
     if (!robust_write(fd, &broken, sizeof(broken)))
+      return false;
+    if (!robust_write(fd, &exact_fallback, sizeof(exact_fallback)))
+      return false;
+    if (!robust_write(fd, &quorum_released, sizeof(quorum_released))
+        || !robust_write(fd, &continued_slices, sizeof(continued_slices)))
+      return false;
+    if (!robust_write(fd, &cfn_seconds, sizeof(cfn_seconds))
+        || !robust_write(fd, &dual_bound, sizeof(dual_bound))
+        || !robust_write(fd, &toulbar_primal_bound, sizeof(toulbar_primal_bound))
+        || !robust_write(fd, &toulbar_dual_bound, sizeof(toulbar_dual_bound)))
       return false;
     auto chosenSize = (int32_t) gr.chosen_strategies.size();
     if (!robust_write(fd, &chosenSize, sizeof(chosenSize)))
@@ -1254,6 +1068,8 @@ struct WCSP_result {
     }
     if (!robust_write(fd, &gr.eval_result.max_usage_at_time, sizeof(gr.eval_result.max_usage_at_time)))
       return false;
+    if (!robust_write(fd, &gr.eval_result.hard_violations, sizeof(gr.eval_result.hard_violations)))
+      return false;
     Int128Split c = splitInt128(gr.eval_result.cost);
     if (!robust_write(fd, &c, sizeof(c)))
       return false;
@@ -1264,6 +1080,19 @@ struct WCSP_result {
     WCSP_result result;
     if (!robust_read(fd, &result.broken, sizeof(result.broken))) {
       throw std::runtime_error("Failed to read 'broken'");
+    }
+    if (!robust_read(fd, &result.exact_fallback, sizeof(result.exact_fallback))) {
+      throw std::runtime_error("Failed to read 'exact_fallback'");
+    }
+    if (!robust_read(fd, &result.quorum_released, sizeof(result.quorum_released))
+        || !robust_read(fd, &result.continued_slices, sizeof(result.continued_slices))) {
+      throw std::runtime_error("Failed to read continuous-solve state");
+    }
+    if (!robust_read(fd, &result.cfn_seconds, sizeof(result.cfn_seconds))
+        || !robust_read(fd, &result.dual_bound, sizeof(result.dual_bound))
+        || !robust_read(fd, &result.toulbar_primal_bound, sizeof(result.toulbar_primal_bound))
+        || !robust_read(fd, &result.toulbar_dual_bound, sizeof(result.toulbar_dual_bound))) {
+      throw std::runtime_error("Failed to read solve timings");
     }
     int32_t chosenSize = 0;
     if (!robust_read(fd, &chosenSize, sizeof(chosenSize))) {
@@ -1289,6 +1118,10 @@ struct WCSP_result {
     if (!robust_read(fd, &result.gr.eval_result.max_usage_at_time, sizeof(result.gr.eval_result.max_usage_at_time))) {
       throw std::runtime_error("Failed to read max_usage_at_time");
     }
+    if (!robust_read(fd, &result.gr.eval_result.hard_violations,
+                     sizeof(result.gr.eval_result.hard_violations))) {
+      throw std::runtime_error("Failed to read hard_violations");
+    }
 
     Int128Split c{};
     if (!robust_read(fd, &c, sizeof(c))) {
@@ -1300,13 +1133,146 @@ struct WCSP_result {
   }
 };
 
+extern double tic_global;
+void trace_result(const std::string &method, int worker, int iteration, const Problem &problem,
+                  const WCSP_result &result) {
+  if (result.gr.chosen_strategies.empty()) return;
+  int violations = 0;
+  long double excess = 0;
+  for (int64_t usage: result.gr.eval_result.usage_at_time) {
+    if (usage > problem.usage_limit) {
+      ++violations;
+      excess += static_cast<long double>(usage - problem.usage_limit);
+    }
+  }
+  long double incumbent = -1.0L;
+  bool incumbent_valid = false;
+  {
+    std::lock_guard<std::mutex> lock(best_solution_mutex);
+    incumbent_valid = is_feasible(problem, best_solution);
+    if (incumbent_valid) incumbent = static_cast<long double>(best_solution.eval_result.cost);
+  }
+  std::lock_guard<std::mutex> lock(trace_mutex);
+  const double toulbar_absolute_gap =
+      result.toulbar_primal_bound >= 0.0 && result.toulbar_dual_bound >= 0.0
+          ? std::max(0.0, result.toulbar_primal_bound - result.toulbar_dual_bound) : -1.0;
+  const double toulbar_relative_gap =
+      toulbar_absolute_gap >= 0.0 && result.toulbar_primal_bound > 0.0
+          ? 100.0 * toulbar_absolute_gap / result.toulbar_primal_bound : -1.0;
+  std::cout << "# TRACE method=" << method
+            << " worker=" << worker
+            << " iteration=" << iteration
+            << " elapsed=" << std::fixed << std::setprecision(3) << (omp_get_wtime() - tic_global)
+            << " cost=" << std::scientific << std::setprecision(10)
+            << static_cast<long double>(result.gr.eval_result.cost)
+            << " incumbent=" << incumbent
+            << " incumbent_valid=" << (incumbent_valid ? 1 : 0)
+            << " max_usage=" << result.gr.eval_result.max_usage_at_time
+            << " limit=" << problem.usage_limit
+            << " violations=" << violations
+            << " hard_violations=" << result.gr.eval_result.hard_violations
+            << " excess_l1=" << excess
+            << " feasible=" << (violations == 0 && result.gr.eval_result.hard_violations == 0 ? 1 : 0)
+            << " exact_fallback=" << result.exact_fallback
+            << " solver_budget=" << result.solver_budget
+            << " base_solver_budget=" << result.base_solver_budget
+            << " quorum_released=" << result.quorum_released
+            << " continued_slices=" << result.continued_slices
+            << " cfn_s=" << result.cfn_seconds
+            << " lower_bound=" << result.dual_bound
+            << " toulbar_primal=" << result.toulbar_primal_bound
+            << " toulbar_dual=" << result.toulbar_dual_bound
+            << " toulbar_gap=" << toulbar_absolute_gap
+            << " toulbar_gap_pct=" << toulbar_relative_gap
+            << std::endl;
+}
+
 enum {
   IS_BEST = -3,
-  IS_OPTIMAL = -4,
-  IS_STOP = -5
+  IS_OPTIMAL = -4
 };
 
 double tic_global;
+
+// JAX protocol. Only the parent publishes verified assignments.
+static std::string solution_output_path;
+static int solution_seed = 1;
+static int solution_num_forks = 8;
+static int solution_wcsp_timeout_seconds = 12;
+static double solution_total_timeout_seconds = 60.0;
+
+bool write_solution_file(const Greedy_Result &solution, const std::string &status,
+                         bool proven_optimal, double elapsed_seconds) {
+  if (solution_output_path.empty()) {
+    return true;
+  }
+
+  // Writes are serialized by best_solution_mutex or run before worker startup.
+  static __int128_t incumbent_cost = -1;
+  static double first_published = 0;
+  const auto current_cost = solution.eval_result.cost;
+  if (current_cost != incumbent_cost) {
+    incumbent_cost = current_cost;
+    first_published = std::max(0.0, elapsed_seconds);
+  }
+  const std::filesystem::path output_path(solution_output_path);
+  const std::filesystem::path temporary_path =
+      output_path.string() + ".tmp." + std::to_string(static_cast<long long>(getpid()));
+  std::ofstream output(temporary_path, std::ios::out | std::ios::trunc);
+  if (!output.is_open()) {
+    std::cerr << "Error: Unable to open solution output " << temporary_path << std::endl;
+    return false;
+  }
+
+  const char *configured_cost_model = std::getenv("XLA_AUTO_SHARDING_COST_MODEL");
+  const std::string cost_model = configured_cost_model != nullptr &&
+                                         std::string(configured_cost_model) == "calibrated"
+                                     ? "calibrated"
+                                     : "legacy";
+  output << "{\n"
+         << "  \"schema_version\": 2,\n"
+         << "  \"status\": \"" << status << "\",\n"
+         << "  \"cost_model\": \"" << cost_model << "\",\n"
+         << "  \"objective\": \"" << solution.eval_result.cost << "\",\n"
+         << "  \"proven_optimal\": " << (proven_optimal ? "true" : "false") << ",\n"
+         << "  \"elapsed_seconds\": " << std::fixed << std::setprecision(6)
+         << std::max(0.0, elapsed_seconds) << ",\n"
+         << "  \"time_to_best_seconds\": " << first_published << ",\n"
+         << "  \"seed\": " << solution_seed << ",\n"
+         << "  \"num_forks\": " << solution_num_forks << ",\n"
+         << "  \"usage_intervals\": " << std::max(solution_num_forks - 1, 7) << ",\n"
+         << "  \"wcsp_timeout_seconds\": " << solution_wcsp_timeout_seconds << ",\n"
+         << "  \"total_timeout_seconds\": " << solution_total_timeout_seconds << ",\n"
+         << "  \"max_usage\": " << solution.eval_result.max_usage_at_time << ",\n"
+         << "  \"strategies\": [";
+  for (size_t i = 0; i < solution.chosen_strategies.size(); ++i) {
+    if (i != 0) output << ", ";
+    output << solution.chosen_strategies[i];
+  }
+  output << "]\n}\n";
+  output.close();
+  if (!output) {
+    std::cerr << "Error: Failed to write solution output " << temporary_path << std::endl;
+    return false;
+  }
+
+  std::error_code error;
+  std::filesystem::rename(temporary_path, output_path, error);
+  if (error) {
+    std::cerr << "Error: Unable to publish solution output " << output_path
+              << ": " << error.message() << std::endl;
+    std::filesystem::remove(temporary_path, error);
+    return false;
+  }
+  return true;
+}
+
+void publish_solution() {
+  const char *status = best_solution.chosen_strategies.empty() ? "no_solution" : "feasible";
+  if (!write_solution_file(best_solution, status, false, omp_get_wtime() - tic_global)) {
+    std::exit(EXIT_FAILURE);
+  }
+}
 
 void print_best_solution_thread(const double finish_time, bool print_solution) {
   while (true) {
@@ -1314,6 +1280,7 @@ void print_best_solution_thread(const double finish_time, bool print_solution) {
       return;
     }
     best_solution_mutex.lock();
+    bool has_valid_incumbent = !best_solution.chosen_strategies.empty();
     if (best_solution.eval_result.cost < previous_best_solution_cost) {
       auto pid_info =
           best_pid != -1 ? " (pid: " +
@@ -1325,7 +1292,8 @@ void print_best_solution_thread(const double finish_time, bool print_solution) {
       double time_point = omp_get_wtime() - tic_global;
       oss << "# Cost: " << std::scientific << std::setprecision(8)
           << static_cast<double>(best_solution.eval_result.cost)
-          << pid_info << " " << std::fixed << std::setprecision(2) << time_point << " s";
+          << pid_info << " " << std::fixed << std::setprecision(2) << time_point << " s"
+          << " method=" << active_method << " hard_violations=0";
       if (print_solution) {
         oss << '\n'
             << '[';
@@ -1337,16 +1305,22 @@ void print_best_solution_thread(const double finish_time, bool print_solution) {
         }
         oss << ']';
       }
-      std::cout << oss.str() << std::endl;
-      write_solution_file(best_solution, "feasible", /*proven_optimal=*/false,
-                          time_point);
+      {
+        std::lock_guard<std::mutex> output_lock(trace_mutex);
+        std::cout << oss.str() << std::endl;
+      }
+      publish_solution();
       previous_best_solution_cost = best_solution.eval_result.cost;
     }
+    const bool finished = omp_get_wtime() > finish_time;
+    if (finished) publish_solution();
     best_solution_mutex.unlock();
-    if (omp_get_wtime() > finish_time) {
-      stop_greedy = true;
-      stop_print = true;
-      return;
+    if (finished) {
+      if (!has_valid_incumbent) {
+        std::lock_guard<std::mutex> output_lock(trace_mutex);
+        std::cout << "# No valid incumbent method=" << active_method << std::endl;
+      }
+      exit(0);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
@@ -1354,14 +1328,13 @@ void print_best_solution_thread(const double finish_time, bool print_solution) {
 
 void print_and_exit_invalid_max_usage(const __int128_t max_usage_allowed, const __int128_t minimal_usage) {
   if (minimal_usage > max_usage_allowed) {
-    write_solution_file(best_solution, "infeasible", /*proven_optimal=*/false,
-                        omp_get_wtime() - tic_global);
     std::ostringstream oss;
     oss << "# Cost: " << std::scientific << std::setprecision(8)
         << std::numeric_limits<double>::infinity() << " (ERROR: Usage limit is " << max_usage_allowed
         << ", but minimum usage is "
         << minimal_usage << ".)\n[]" << std::endl;
     std::cout << oss.str();
+    write_solution_file(best_solution, "infeasible", false, omp_get_wtime() - tic_global);
     exit(0);
   }
 }
@@ -1371,13 +1344,6 @@ void back_ground_greedy(const Problem &problem, const Greedy_Result &mrs, int64_
   Option_Helper option_helper(problem);
   Greedy_Result gr_best = run_greedy(problem, mrs, option_helper, max_iterations, time_out_in_s, seed, threads, false,
                                      true);
-}
-
-Cost penalized_node_cost(const Problem &problem, int64_t strategy,
-                         int64_t min_usage, double weight) {
-  const double penalty = weight * (double(problem.usages[strategy]) - double(min_usage));
-  const double cost = ceil(double(problem.node_costs.strategies[strategy]) + penalty);
-  return cost >= static_cast<double>(kTopCost) ? kTopCost : Cost(cost);
 }
 
 void add_nodes_and_edges(const Problem &problem, WeightedCSP &csp, const std::vector<int64_t> &min_usages,
@@ -1392,7 +1358,14 @@ void add_nodes_and_edges(const Problem &problem, WeightedCSP &csp, const std::ve
     Double min_val = std::numeric_limits<Double>::max();
     Double max_val = 0;
     for (int64_t j = b; j < e; ++j) {
-      const Cost val = penalized_node_cost(problem, j, min_usages[i - 1], node_usage_weight[i - 1]);
+      Cost val = 0;
+      double penalty = node_usage_weight[i - 1] * (double(problem.usages[j]) - double(min_usages[i - 1]));
+      const double wval = ceil(double(problem.node_costs.strategies[j]) + penalty);
+      if (wval + 2 > double(LONGLONG_MAX)) {
+        val = LONGLONG_MAX;
+      } else {
+        val = Cost(wval);
+      }
       table[j - b] = val;
       if (double(val) < min_val) {
         min_val = double(val);
@@ -1414,9 +1387,6 @@ void add_nodes_and_edges(const Problem &problem, WeightedCSP &csp, const std::ve
     const int64_t e = problem.edge_costs.ranges[i / 2 + 1];
     vector<Cost> costs(problem.edge_costs.strategies_combinations.begin() + b,
                        problem.edge_costs.strategies_combinations.begin() + e);
-    std::transform(costs.begin(), costs.end(), costs.begin(), [](Cost cost) {
-      return std::min(cost, static_cast<Cost>(kTopCost));
-    });
     const Cost min_cost = *std::min_element(costs.begin(), costs.end());
     const Cost max_cost = *std::max_element(costs.begin(), costs.end());
 
@@ -1433,136 +1403,10 @@ struct Processes_Running {
   int total;
 };
 
-void log_inner_solve(const Problem &problem, const std::vector<int64_t> &min_usages,
-                     const vector<double> &weights, const Solver &solver,
-                     const Eval_Result *evaluation, int task, double elapsed, int timeout) {
-  const bool found = evaluation != nullptr;
-  const bool optimal = found && !ToulBar2::limited && ToulBar2::deltaUb == MIN_COST;
-  const Cost incumbent = found ? solver.getSolutionCost() : kTopCost;
-  const Cost lower_bound = optimal ? incumbent : solver.getSearchLowerBound();
-  const auto &reference = problem.diagnostic_solution.empty()
-      ? problem.initial_solution : problem.diagnostic_solution;
-  __int128_t reference_cost = 0;
-  __int128_t max_surcharge = 0;
-  bool reference_finite = !reference.empty();
-  bool retained_domain = true;
-
-  // Integer interval multipliers, scaled to fractions of a cost unit per byte.
-  // Cover the surcharge actually posted to ToulBar2, including its rounding.
-  constexpr int64_t scale = 1024;
-  struct Requirement {
-    int64_t start, end;
-    __int128_t rate;
-  };
-  vector<Requirement> requirements;
-  vector<__int128_t> baseline(problem.intervals_max + 1);
-  __int128_t fixed_surcharge = 0;
-  for (size_t node = 0; node < min_usages.size(); ++node) {
-    const auto start = problem.intervals[node * 2];
-    const auto end = problem.intervals[node * 2 + 1];
-    const auto first = problem.node_costs.ranges[node];
-    __int128_t max_extra = 0, fixed_extra = 0, rate = 0;
-    for (auto k = first; k < problem.node_costs.ranges[node + 1]; ++k) {
-      const auto posted = penalized_node_cost(problem, k, min_usages[node], weights[node]);
-      if (!reference.empty() && k == first + reference[node]) {
-        reference_finite &= posted < kTopCost;
-        reference_cost += posted;
-      }
-      if (posted >= kTopCost) {
-        retained_domain &= problem.node_costs.strategies[k] >= kTopCost;
-        continue;
-      }
-      const auto extra = __int128_t(posted) - problem.node_costs.strategies[k];
-      const auto bytes = problem.usages[k] - min_usages[node];
-      max_extra = std::max(max_extra, extra);
-      if (bytes == 0) {
-        fixed_extra = std::max(fixed_extra, extra);
-      } else {
-        rate = std::max(rate, (extra * scale + bytes - 1) / bytes);
-      }
-    }
-    max_surcharge += max_extra;
-    if (start < end) {
-      fixed_surcharge += fixed_extra;
-      baseline[start] += min_usages[node];
-      baseline[end] -= min_usages[node];
-      if (rate > 0) {
-        requirements.push_back({start, end, rate});
-      }
-    } else {
-      fixed_surcharge += max_extra;
-    }
-  }
-  if (!reference.empty()) {
-    for (size_t edge = 0; edge < problem.edges.size(); edge += 2) {
-      const auto cost = get_edge_cost(problem, reference, edge);
-      reference_finite &= cost < kTopCost;
-      reference_cost += cost;
-    }
-  }
-
-  std::partial_sum(baseline.begin(), baseline.end(), baseline.begin());
-  std::sort(requirements.begin(), requirements.end(),
-            [](const auto &a, const auto &b) { return a.end < b.end; });
-  vector<std::pair<int64_t, __int128_t>> prefix;
-  __int128_t total_rate = 0, capacity_charge = 0;
-  for (const auto &[start, end, rate] : requirements) {
-    const auto first_live = std::lower_bound(prefix.begin(), prefix.end(), start,
-        [](const auto &entry, int64_t t) { return entry.first < t; });
-    const auto before_start = first_live == prefix.begin() ? 0 : std::prev(first_live)->second;
-    const auto missing = rate - (total_rate - before_start);
-    if (missing > 0) {
-      total_rate += missing;
-      prefix.emplace_back(end - 1, total_rate);
-      capacity_charge += missing * (problem.usage_limit - baseline[end - 1]);
-    }
-  }
-  // Ceiling the correction leaves an integer lower bound. The node-only
-  // memory cap is a relaxation when resharding buffers are nonnegative.
-  const auto cap_correction = fixed_surcharge +
-      (capacity_charge + (capacity_charge > 0 ? scale - 1 : 0)) / scale;
-  const bool nonnegative_edge_memory = std::none_of(
-      problem.edge_usages.begin(), problem.edge_usages.end(), [](auto bytes) { return bytes < 0; });
-  std::ostringstream line;
-  line << "# ToulBar2 {\"pid\":" << getpid() << ",\"task\":" << task
-       << ",\"seconds\":" << elapsed
-       << ",\"timeout_seconds\":" << timeout
-       << ",\"proven_optimal\":" << (optimal ? "true" : "false")
-       << ",\"search_limited\":" << (ToulBar2::limited ? "true" : "false")
-       << ",\"nodes\":" << solver.getNbNodes()
-       << ",\"lower_bound\":" << lower_bound << ",\"incumbent_cost\":";
-  if (found) {
-    line << incumbent << ",\"unpenalized_cost_ns\":" << evaluation->cost
-         << ",\"modeled_peak_bytes\":" << evaluation->max_usage_at_time
-         << ",\"within_memory_limit\":"
-         << (evaluation->max_usage_at_time <= problem.usage_limit ? "true" : "false");
-  } else {
-    line << "null,\"unpenalized_cost_ns\":null,\"modeled_peak_bytes\":null"
-         << ",\"within_memory_limit\":null";
-  }
-  line << ",\"memory_limit_bytes\":" << problem.usage_limit << ",\"reference_cost\":";
-  if (reference_finite) {
-    line << reference_cost;
-  } else {
-    line << "null";
-  }
-  line << ",\"unconstrained_lower_bound\":";
-  if (retained_domain) {
-    line << __int128_t(lower_bound) - max_surcharge << ",\"memory_constrained_lower_bound\":"
-         << __int128_t(lower_bound) -
-                (nonnegative_edge_memory ? std::min(max_surcharge, cap_correction) : max_surcharge);
-  } else {
-    line << "null,\"memory_constrained_lower_bound\":null";
-  }
-  line << "}\n";
-  const auto record = line.str();
-  // Keep each fork's record together in the shared solver log.
-  [[maybe_unused]] const auto written = write(STDERR_FILENO, record.data(), record.size());
-}
-
 enum {
   TIME_ERROR = -1,
-  SOLVER_CRASH = -2
+  SOLVER_CRASH = -2,
+  PROVEN_NO_SOLUTION = -3
 };
 
 void set_usage_constraints(const Problem &problem, WeightedCSP &csp) {
@@ -1628,13 +1472,24 @@ void init_solver_optimal_once(int seed) {
 }
 
 WCSP_result optimal_wcsp(const Problem &problem,
-                         const vector<int64_t> &min_usages, int timeout) {
+                         const vector<int64_t> &min_usages,
+                         const Greedy_Result &feasible_seed, int timeout) {
   double tic = omp_get_wtime();
-  const Cost top = kTopCost;
+  const Cost top = TOP_LIMIT;
   WeightedCSPSolver *solver = WeightedCSPSolver::makeWeightedCSPSolver(top);
   const std::vector<double> weights(problem.node_costs.ranges.size() - 1, 0);
   add_nodes_and_edges(problem, *solver->getWCSP(), min_usages, weights, -1);
   set_usage_constraints(problem, *solver->getWCSP());
+  if (is_feasible(problem, feasible_seed)
+      && feasible_seed.eval_result.cost < TOP_LIMIT - 1) {
+    TAssign seed_assignment;
+    for (size_t node = 0; node < feasible_seed.chosen_strategies.size(); ++node) {
+      seed_assignment[static_cast<int>(node)] = feasible_seed.chosen_strategies[node];
+    }
+    const Cost seed_cost = static_cast<Cost>(feasible_seed.eval_result.cost);
+    solver->getWCSP()->setSolution(seed_cost, &seed_assignment);
+    solver->getWCSP()->updateUb(seed_cost + UNIT_COST);
+  }
   solver->getWCSP()->sortConstraints();
   tb2checkOptions();
   double toc = omp_get_wtime();
@@ -1646,26 +1501,202 @@ WCSP_result optimal_wcsp(const Problem &problem,
   timeout = std::max(timeout - int(toc - tic + 1), 1);
 
   signal(SIGINT, timeOut);
+  // Toulbar2's timer is based on virtual CPU time.  Under CPU contention that
+  // can expire substantially later than the driver's wall-clock deadline, so
+  // also interrupt the exact solve on wall time and leave enough time for the
+  // child to serialize its incumbent and bounds back to the parent.
+  signal(SIGALRM, timeOut);
   timer(timeout);
+  alarm(static_cast<unsigned int>(timeout));
 
   vector<Value> sol;
   Greedy_Result mrs;
   int broken = 0;
-  if (solver->solve()) {
+  const bool solver_has_solution = solver->solve();
+  alarm(0);
+  if (solver_has_solution) {
     solver->getSolution(sol);
-    auto sol_cost = solver->getSolutionCost();
     mrs = {sol, eval_solution(problem, sol)};
     for (int64_t usage_at_time: mrs.eval_result.usage_at_time) {
       if (usage_at_time > problem.usage_limit) {
         broken++;
       }
     }
+  } else if (is_feasible(problem, feasible_seed)) {
+    // Toulbar2 can report no newly discovered solution when an exact search is
+    // interrupted during preprocessing.  The seeded incumbent is still valid;
+    // publish it instead of losing the entire exact-worker result.
+    mrs = feasible_seed;
   } else {
+    timerStop();
     delete solver;
     return WCSP_result{TIME_ERROR, {}};
   }
+  timerStop();
+  const double primal_bound = solver_has_solution
+      ? static_cast<double>(solver->getSolutionValue())
+      : static_cast<double>(mrs.eval_result.cost);
+  const double dual_bound = std::min(
+      static_cast<double>(solver->getDDualBound()), primal_bound);
   delete solver;
-  return {broken, mrs};
+  WCSP_result result{broken, mrs};
+  result.exact_fallback = solver_has_solution ? 0 : 1;
+  result.dual_bound = dual_bound;
+  result.toulbar_primal_bound = primal_bound;
+  result.toulbar_dual_bound = dual_bound;
+  return result;
+}
+
+struct Continuous_Solve_Coordinator {
+  struct Shared_State {
+    std::atomic<uint64_t> useful_worker_mask{0};
+    std::atomic<uint64_t> broken_worker_mask{0};
+    std::atomic<uint64_t> feasible_worker_mask{0};
+    std::atomic<uint64_t> finished_worker_mask{0};
+    std::atomic<uint64_t> exhausted_worker_mask{0};
+  };
+
+  explicit Continuous_Solve_Coordinator(int required_workers)
+      : quorum(std::max(1, required_workers)) {
+    void *memory = mmap(nullptr, sizeof(Shared_State), PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) throw std::runtime_error("Cannot allocate shared solve coordinator");
+    state = new(memory) Shared_State();
+  }
+
+  ~Continuous_Solve_Coordinator() {
+    state->~Shared_State();
+    munmap(state, sizeof(Shared_State));
+  }
+
+  Continuous_Solve_Coordinator(const Continuous_Solve_Coordinator &) = delete;
+  Continuous_Solve_Coordinator &operator=(const Continuous_Solve_Coordinator &) = delete;
+
+  void mark_useful(int rank, bool feasible) {
+    if (rank < 0 || rank >= 64) return;
+    const uint64_t bit = uint64_t{1} << rank;
+    if (feasible) {
+      state->broken_worker_mask.fetch_and(~bit, std::memory_order_relaxed);
+      state->feasible_worker_mask.fetch_or(bit, std::memory_order_relaxed);
+    } else {
+      state->feasible_worker_mask.fetch_and(~bit, std::memory_order_relaxed);
+      state->broken_worker_mask.fetch_or(bit, std::memory_order_relaxed);
+    }
+    state->useful_worker_mask.fetch_or(bit, std::memory_order_relaxed);
+  }
+
+  void mark_finished(int rank) {
+    if (rank < 0 || rank >= 64) return;
+    state->finished_worker_mask.fetch_or(uint64_t{1} << rank,
+                                         std::memory_order_relaxed);
+  }
+
+  int useful_count() const {
+    return __builtin_popcountll(state->useful_worker_mask.load(std::memory_order_relaxed));
+  }
+
+  int broken_count() const {
+    return __builtin_popcountll(state->broken_worker_mask.load(std::memory_order_relaxed));
+  }
+
+  int feasible_count() const {
+    return __builtin_popcountll(state->feasible_worker_mask.load(std::memory_order_relaxed));
+  }
+
+  int finished_count() const {
+    return __builtin_popcountll(state->finished_worker_mask.load(std::memory_order_relaxed));
+  }
+
+  void mark_exhausted(int rank) {
+    if (rank < 0 || rank >= 64) return;
+    state->exhausted_worker_mask.fetch_or(uint64_t{1} << rank,
+                                          std::memory_order_relaxed);
+  }
+
+  int exhausted_count() const {
+    return __builtin_popcountll(state->exhausted_worker_mask.load(std::memory_order_relaxed));
+  }
+
+  bool completion_ready() const {
+    // An assignment (even resource-infeasible) or a completed proof is useful
+    // round evidence. A timeout or failed process without either is not.
+    const uint64_t ready = state->useful_worker_mask.load(std::memory_order_relaxed)
+        | state->exhausted_worker_mask.load(std::memory_order_relaxed);
+    return __builtin_popcountll(ready) >= quorum;
+  }
+
+  void reset() {
+    state->broken_worker_mask.store(0, std::memory_order_relaxed);
+    state->feasible_worker_mask.store(0, std::memory_order_relaxed);
+    state->useful_worker_mask.store(0, std::memory_order_relaxed);
+    state->finished_worker_mask.store(0, std::memory_order_relaxed);
+    state->exhausted_worker_mask.store(0, std::memory_order_relaxed);
+  }
+
+  const int quorum;
+  Shared_State *state = nullptr;
+};
+
+static_assert(std::atomic<uint64_t>::is_always_lock_free,
+              "The signal-safe shared completion bitmap must be lock-free");
+
+static Continuous_Solve_Coordinator *active_completion_coordinator = nullptr;
+static int active_completion_rank = -1;
+static volatile sig_atomic_t continuous_seconds_remaining = 0;
+static volatile sig_atomic_t continuous_slices_used = 0;
+static volatile sig_atomic_t continuous_quorum_stop = 0;
+static WeightedCSPSolver *active_continuous_solver = nullptr;
+static const Problem *active_continuous_problem = nullptr;
+static WCSP_result *active_continuous_incumbent = nullptr;
+static std::function<void(const WCSP_result &)> *active_continuous_progress = nullptr;
+
+void continuous_new_solution(int, void *) {
+  if (active_continuous_solver == nullptr || active_continuous_problem == nullptr
+      || active_continuous_incumbent == nullptr)
+    return;
+  try {
+    vector<Value> solution;
+    active_continuous_solver->getSolution(solution);
+    if (solution.empty()) return;
+    Greedy_Result incumbent{solution, eval_solution(*active_continuous_problem, solution)};
+    if (!is_hard_valid(incumbent)) return;
+    int broken = 0;
+    for (int64_t usage: incumbent.eval_result.usage_at_time) {
+      if (usage > active_continuous_problem->usage_limit) ++broken;
+    }
+    WCSP_result result{broken, std::move(incumbent)};
+    result.dual_bound = static_cast<double>(active_continuous_solver->getDDualBound());
+    result.toulbar_primal_bound =
+        static_cast<double>(active_continuous_solver->getSolutionValue());
+    result.toulbar_dual_bound = result.dual_bound;
+    *active_continuous_incumbent = result;
+    if (active_completion_coordinator != nullptr)
+      active_completion_coordinator->mark_useful(active_completion_rank, broken == 0);
+    if (active_continuous_progress != nullptr)
+      (*active_continuous_progress)(result);
+  } catch (...) {
+    // A reporting failure must not abort Toulbar's active search.
+  }
+}
+
+void continuous_time_out(int sig) {
+  // Reaching a timer boundary does not prove this subproblem infeasible.
+  // Re-arm the timer in-place until every worker has evidence or budget ends.
+  if (active_completion_coordinator != nullptr
+      && continuous_seconds_remaining > 0
+      && !active_completion_coordinator->completion_ready()) {
+    const int seconds_remaining = continuous_seconds_remaining;
+    const int next_slice = seconds_remaining < 5 ? seconds_remaining : 5;
+    continuous_seconds_remaining -= next_slice;
+    continuous_slices_used = continuous_slices_used + 1;
+    timer(next_slice);
+    signal(SIGVTALRM, continuous_time_out);
+    return;
+  }
+  if (active_completion_coordinator != nullptr
+      && active_completion_coordinator->completion_ready())
+    continuous_quorum_stop = 1;
+  timeOut(sig);
 }
 
 WCSP_result deep_greedy_wcsp(const Problem &problem, const Greedy_Result &min_usage_rs, int seed, double tic_global,
@@ -1674,70 +1705,121 @@ WCSP_result deep_greedy_wcsp(const Problem &problem, const Greedy_Result &min_us
                              const Processes_Running process_info,
                              std::function<void(const WCSP_result &)> progress_callback,
                              int time_out, bool is_best,
-                             const Option_Helper &option_helper) {
+                             const Option_Helper &option_helper,
+                             Continuous_Solve_Coordinator *completion_coordinator,
+                             int completion_rank,
+                             int base_time_out) {
   Xoroshiro128Plus prng(seed);
 
   if (process_info.pid == IS_OPTIMAL) {
     init_solver_optimal_once(seed);
-    double tic = omp_get_wtime();
-    WCSP_result result = optimal_wcsp(problem, min_usages, time_out);
-    double toc = omp_get_wtime();
-    if (toc - tic + 1 > time_out) {
-      if (result.broken == 0) {
-        result.gr = run_greedy(problem, result.gr, option_helper, 1, 1, prng.rand_int(0, 1000000000));
-      }
-    }
-    return result;
+    return optimal_wcsp(problem, min_usages, min_usage_rs, time_out);
   }
   init_solver_once(seed);
 
   int broken = 1;
+  const double cfn_start = omp_get_wtime();
   Greedy_Result mrs;
-  const Cost top = kTopCost;
+  const Cost top = TOP_LIMIT;
 
   vector<Value> sol;
   WeightedCSPSolver *solver = WeightedCSPSolver::makeWeightedCSPSolver(top);
 
   int ne_seed = -1;
-  add_nodes_and_edges(problem, *solver->getWCSP(), min_usages, node_usage_weight, ne_seed);
-  solver->getWCSP()->sortConstraints();
-  tb2checkOptions();
+  try {
+    add_nodes_and_edges(problem, *solver->getWCSP(), min_usages, node_usage_weight, ne_seed);
+    solver->getWCSP()->sortConstraints();
+    tb2checkOptions();
+  } catch (const Contradiction &) {
+    // Excessive penalties can make the encoded cutoff inconsistent already
+    // during model construction, before solve() gets a chance to report it.
+    if (completion_coordinator != nullptr)
+      completion_coordinator->mark_exhausted(completion_rank);
+    delete solver;
+    return WCSP_result{PROVEN_NO_SOLUTION, {}};
+  }
   double time_left_in_seconds = total_seconds_running_time - (omp_get_wtime() - tic_global) - 1;
   time_out = std::max(std::min<int>(int(time_left_in_seconds), time_out), 1);
+  const int initial_time_out = completion_coordinator != nullptr && base_time_out > 0
+      ? std::min(time_out, base_time_out) : time_out;
+  active_completion_coordinator = completion_coordinator;
+  active_completion_rank = completion_rank;
+  continuous_seconds_remaining = std::max(0, time_out - initial_time_out);
+  continuous_slices_used = 0;
+  continuous_quorum_stop = 0;
+  WCSP_result callback_incumbent;
+  active_continuous_solver = solver;
+  active_continuous_problem = &problem;
+  active_continuous_incumbent = &callback_incumbent;
+  active_continuous_progress = &progress_callback;
+  ToulBar2::newsolution = completion_coordinator != nullptr
+      ? continuous_new_solution : nullptr;
   ToulBar2::startCpuTime = cpuTime();
   ToulBar2::startRealTime = realTime();
 #ifndef __WIN32__
   signal(SIGINT, timeOut);
-  if (time_out > 0)
-    timer(time_out);
+  if (initial_time_out > 0) {
+    timer(initial_time_out);
+    if (completion_coordinator != nullptr)
+      signal(SIGVTALRM, continuous_time_out);
+  }
 #endif
-  const double started = omp_get_wtime();
-  const bool found = solver->solve();
-  const double elapsed = omp_get_wtime() - started;
-  if (found) {
+  const bool solver_has_solution = solver->solve();
+  const bool search_complete = !ToulBar2::limited;
+#ifndef __WIN32__
+  timerStop();
+#endif
+  ToulBar2::newsolution = nullptr;
+  active_completion_coordinator = nullptr;
+  active_continuous_solver = nullptr;
+  active_continuous_problem = nullptr;
+  active_continuous_incumbent = nullptr;
+  active_continuous_progress = nullptr;
+  const double raw_dual_bound = static_cast<double>(solver->getDDualBound());
+  double raw_primal_bound = -1.0;
+  if (solver_has_solution) {
+    raw_primal_bound = static_cast<double>(solver->getSolutionValue());
     solver->getSolution(sol);
     mrs = Greedy_Result{sol, eval_solution(problem, sol)};
-  }
-  if (std::getenv("IOPDDL_LOG_INNER_SOLVES")) {
-    log_inner_solve(problem, min_usages, node_usage_weight, *static_cast<Solver *>(solver),
-                    found ? &mrs.eval_result : nullptr, process_info.pid, elapsed, time_out);
-  }
-  if (found) {
-    broken = 0;
-    for (int64_t usage_at_time: mrs.eval_result.usage_at_time) {
-      if (usage_at_time > problem.usage_limit) {
-        broken++;
-      }
-    }
-    if (broken == 0) {
-      mrs = run_greedy(problem, mrs, option_helper, 1, 1, prng.rand_int(0, 1000000000));
-    }
-    delete solver;
-    return WCSP_result{broken, mrs};
+  } else if (!callback_incumbent.gr.chosen_strategies.empty()) {
+    mrs = std::move(callback_incumbent.gr);
+    broken = callback_incumbent.broken;
+    raw_primal_bound = callback_incumbent.toulbar_primal_bound;
   } else {
+    // Toulbar's false return alone also covers interrupted searches. Only a
+    // complete search proves there is no assignment below the WCSP cutoff.
+    if (search_complete && completion_coordinator != nullptr)
+      completion_coordinator->mark_exhausted(completion_rank);
     delete solver;
-    return WCSP_result{TIME_ERROR, {}};
+    WCSP_result result{search_complete ? PROVEN_NO_SOLUTION : TIME_ERROR, {}};
+    result.quorum_released = continuous_quorum_stop;
+    result.continued_slices = continuous_slices_used;
+    return result;
   }
+  if (!is_hard_valid(mrs)) {
+    delete solver;
+    WCSP_result result{TIME_ERROR, {}};
+    result.quorum_released = continuous_quorum_stop;
+    result.continued_slices = continuous_slices_used;
+    return result;
+  }
+  broken = 0;
+  for (int64_t usage_at_time: mrs.eval_result.usage_at_time) {
+    if (usage_at_time > problem.usage_limit) ++broken;
+  }
+  delete solver;
+  const double cfn_seconds = omp_get_wtime() - cfn_start;
+  if (broken == 0) {
+    mrs = run_greedy(problem, mrs, option_helper, 1, 1, prng.rand_int(0, 1000000000));
+  }
+  WCSP_result result{broken, mrs};
+  result.cfn_seconds = cfn_seconds;
+  result.dual_bound = raw_dual_bound;
+  result.toulbar_primal_bound = raw_primal_bound;
+  result.toulbar_dual_bound = raw_dual_bound;
+  result.quorum_released = continuous_quorum_stop;
+  result.continued_slices = continuous_slices_used;
+  return result;
 }
 
 WCSP_result compute_deep_greedy_wcsp_forked(const Problem &problem,
@@ -1750,7 +1832,10 @@ WCSP_result compute_deep_greedy_wcsp_forked(const Problem &problem,
                                             const vector<double> &node_usage_weight,
                                             Processes_Running process_info,
                                             int time_out,
-                                            const Option_Helper &option_helper) {
+                                            const Option_Helper &option_helper,
+                                            Continuous_Solve_Coordinator *completion_coordinator = nullptr,
+                                            int completion_rank = -1,
+                                            int base_time_out = -1) {
   static std::mutex fork_mutex;
   fork_mutex.lock();
   int finalPipe[2];
@@ -1762,13 +1847,14 @@ WCSP_result compute_deep_greedy_wcsp_forked(const Problem &problem,
   }
 
   pid_t pid = fork();
-  fork_mutex.unlock();
 
   if (pid == -1) {
+    fork_mutex.unlock();
     return WCSP_result{};
   }
 
   if (pid == 0) {
+    fork_mutex.unlock();
     close(finalPipe[0]);
     close(progressPipe[0]);
 #ifdef __linux__
@@ -1806,7 +1892,10 @@ WCSP_result compute_deep_greedy_wcsp_forked(const Problem &problem,
                                      progress_callback,
                                      time_out,
                                      is_best,
-                                     option_helper);
+                                     option_helper,
+                                     completion_coordinator,
+                                     completion_rank,
+                                     base_time_out);
     }
     catch (...) {
       finalResult.broken = SOLVER_CRASH;
@@ -1819,8 +1908,49 @@ WCSP_result compute_deep_greedy_wcsp_forked(const Problem &problem,
   } else {
     close(finalPipe[1]);
     close(progressPipe[1]);
+    // Do not let another worker fork until these write ends are closed in the
+    // parent. Otherwise that child inherits them and can keep our result pipes
+    // open long after the actual solver child has exited.
+    fork_mutex.unlock();
 
     std::atomic<bool> childDone{false};
+    std::thread solverWatchdog;
+    if (process_info.pid == IS_OPTIMAL) {
+      solverWatchdog = std::thread([&, pid, time_out]() {
+        const auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::seconds(time_out);
+        while (!childDone && std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (childDone) return;
+
+        // Ask Toulbar2 to stop cleanly first so it can publish its incumbent.
+        kill(pid, SIGINT);
+        const auto grace_deadline = std::chrono::steady_clock::now()
+            + std::chrono::seconds(1);
+        while (!childDone && std::chrono::steady_clock::now() < grace_deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        // Some propagation phases do not observe Toulbar2::interrupted promptly.
+        // Enforce the driver's wall deadline; the parent will publish the known
+        // feasible seed if the child cannot serialize a newer state.
+        if (!childDone) kill(pid, SIGTERM);
+      });
+    } else {
+      solverWatchdog = std::thread([&, pid, time_out]() {
+        const auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::seconds(time_out);
+        while (!childDone && std::chrono::steady_clock::now() < deadline)
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (childDone) return;
+        kill(pid, SIGINT);
+        const auto grace_deadline = std::chrono::steady_clock::now()
+            + std::chrono::seconds(2);
+        while (!childDone && std::chrono::steady_clock::now() < grace_deadline)
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (!childDone) kill(pid, SIGTERM);
+      });
+    }
     std::thread progressListener([&]() {
       while (!childDone) {
         try {
@@ -1836,10 +1966,61 @@ WCSP_result compute_deep_greedy_wcsp_forked(const Problem &problem,
       finalResult = WCSP_result::deserialize(finalPipe[0]);
     }
     catch (...) {
-      finalResult.broken = SOLVER_CRASH;
+      if (process_info.pid == IS_OPTIMAL && is_feasible(problem, min_usage_rs)) {
+        finalResult = WCSP_result{0, min_usage_rs};
+        finalResult.exact_fallback = 1;
+        finalResult.toulbar_primal_bound =
+            static_cast<double>(min_usage_rs.eval_result.cost);
+      } else {
+        finalResult.broken = SOLVER_CRASH;
+      }
     }
+    if (process_info.pid == IS_OPTIMAL && finalResult.gr.chosen_strategies.empty()) {
+      std::lock_guard<std::mutex> lock(best_solution_mutex);
+      if (is_feasible(problem, best_solution)) {
+        finalResult = WCSP_result{0, best_solution};
+        finalResult.exact_fallback = 1;
+        finalResult.toulbar_primal_bound =
+            static_cast<double>(best_solution.eval_result.cost);
+      }
+    }
+    if (completion_coordinator != nullptr && completion_rank >= 0
+        && !finalResult.gr.chosen_strategies.empty()
+        && is_hard_valid(finalResult.gr)) {
+      completion_coordinator->mark_useful(
+          completion_rank, is_feasible(problem, finalResult.gr));
+    }
+    if (completion_coordinator != nullptr && completion_rank >= 0)
+      completion_coordinator->mark_finished(completion_rank);
     childDone = true;
+    if (solverWatchdog.joinable()) solverWatchdog.join();
     progressListener.join();
+    finalResult.solver_budget = time_out;
+    finalResult.base_solver_budget = base_time_out;
+    if (completion_coordinator != nullptr && completion_rank >= 0) {
+      std::lock_guard<std::mutex> output_lock(trace_mutex);
+      std::cout << "# CONTINUOUS worker=" << completion_rank
+                << " solver_pid=" << pid
+                << " base_budget=" << base_time_out
+                << " max_budget=" << time_out
+                << " continued_slices=" << finalResult.continued_slices
+                << " quorum_released=" << finalResult.quorum_released
+                << " useful_ready=" << completion_coordinator->useful_count()
+                << " broken_ready=" << completion_coordinator->broken_count()
+                << " feasible_ready=" << completion_coordinator->feasible_count()
+                << " finished_ready=" << completion_coordinator->finished_count()
+                << " exhausted_ready=" << completion_coordinator->exhausted_count()
+                << " solve_status="
+                << (finalResult.broken == PROVEN_NO_SOLUTION ? "proven_no_solution"
+                    : finalResult.broken == TIME_ERROR ? "unresolved"
+                    : finalResult.broken == SOLVER_CRASH ? "failed" : "assignment")
+                << " boundary_ready="
+                << (completion_coordinator->broken_count() > 0
+                    && completion_coordinator->feasible_count() > 0 ? 1 : 0)
+                << " returned_assignment="
+                << (!finalResult.gr.chosen_strategies.empty() ? 1 : 0)
+                << std::endl;
+    }
     close(finalPipe[0]);
     close(progressPipe[0]);
     waitpid(pid, nullptr, 0);
@@ -1934,7 +2115,7 @@ std::pair<Const_Data, Usages> make_usages_func(const Problem &problem, int num_u
 
 void update_intervall(const Problem &problem, vector<std::vector<int64_t>> &node_max_concurrent_usages,
                       const WCSP_result &result, int j) {
-  if (result.broken == SOLVER_CRASH || result.broken == TIME_ERROR) {
+  if (result.broken < 0) {
     return;
   }
   for (size_t i = 0; i < node_max_concurrent_usages[j].size(); i++) {
@@ -1966,23 +2147,18 @@ struct Broken_State {
   }
 };
 
+struct Node_Round_Evidence {
+  int useful = 0;
+  int broken = 0;
+  int feasible = 0;
+  int finished = 0;
+
+};
+
 void update_usages_func(const Problem &problem, const Const_Data &cd, int num_usage_intervals, Usages &u,
                         const vector<WCSP_result> &results,
                         const vector<std::vector<int64_t>> &node_max_concurrent_usages, Broken_State &bs) {
   const auto n = problem.node_costs.ranges.size() - 1;
-
-  int64_t num_errors = 0;
-  for (int64_t j = 0; j < num_usage_intervals; j++) {
-    if (results[j].broken == TIME_ERROR) {
-      return;
-    }
-    if (results[j].broken == SOLVER_CRASH) {
-      num_errors++;
-    }
-  }
-  if (num_errors == num_usage_intervals) {
-    return;
-  }
 
   ++bs.iterations;
 
@@ -1999,7 +2175,7 @@ void update_usages_func(const Problem &problem, const Const_Data &cd, int num_us
     const int64_t b = problem.node_costs.ranges[i];
     const int64_t e = problem.node_costs.ranges[i + 1];
     for (int64_t j = 0; j < num_usage_intervals; j++) {
-      if (results[j].broken == TIME_ERROR || results[j].broken == SOLVER_CRASH) {
+      if (results[j].broken < 0) {
         continue;
       }
       auto max_usage = node_max_concurrent_usages[j][i];
@@ -2123,15 +2299,22 @@ bool is_try_optimal(const Problem &problem) {
   return false;
 }
 
-void request_graceful_stop() {
-  stop_greedy = true;
+void save_exit() {
+  std::this_thread::sleep_for(std::chrono::milliseconds(110));
   stop_print = true;
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  {
+    std::lock_guard<std::mutex> lock(best_solution_mutex);
+    publish_solution();
+  }
+  exit(0);
 }
 
 class Usage_Manager {
 public:
   Usage_Manager(const Problem &problem, int num_usage_intervals, int best_threads, int64_t seed, int timout_start, int manager_id,
-                double tic_global, double total_seconds_running_time) : problem(problem),
+                double tic_global, double total_seconds_running_time,
+                Continuous_Solve_Coordinator *completion_coordinator) : problem(problem),
                                                                         pnrg(seed),
                                                                         num_usage_intervals(
                                                                             num_usage_intervals),
@@ -2139,14 +2322,15 @@ public:
                                                                         tic_global(tic_global),
                                                                         total_seconds_running_time(
                                                                             total_seconds_running_time),
+                                                                        completion_coordinator(completion_coordinator),
                                                                         bs(problem.node_costs.ranges.size() - 1) {
 
     timout = timout_start;
     max_timeout = timout_start * 2 + 1;
 
     if (manager_id != 0) {
-      std::tie(allowed, usages) = make_usages_func(problem, num_usage_intervals,
-                                                   int(pnrg.rand_int(INT32_MIN, INT32_MAX)));
+      std::tie(allowed, usages) = make_usages_func(
+          problem, num_usage_intervals, int(pnrg.rand_int(INT32_MIN, INT32_MAX)));
     } else {
       std::tie(allowed, usages) = make_usages_func(problem, num_usage_intervals, -1);
     }
@@ -2159,11 +2343,28 @@ public:
 
   Task get_task() {
     Task task;
+    task_mutex.lock();
+    if (!optimal_pid_executed && is_try_optimal(problem)) {
+      optimal_pid_executed = true;
+      other_running++;
+      const int seed = int(pnrg.rand_int(std::numeric_limits<int>::lowest(),
+                                        std::numeric_limits<int>::max()));
+      const int time_left_in_seconds = std::max<int>(
+          int(total_seconds_running_time - (omp_get_wtime() - tic_global))
+              - EXACT_RETURN_MARGIN_SECONDS,
+          1);
+      task = Task{best_weights, IS_OPTIMAL, seed, time_left_in_seconds};
+      {
+        std::lock_guard<std::mutex> output_lock(trace_mutex);
+        std::cout << "# Exact solver started immediately timeout="
+                  << time_left_in_seconds << " s" << std::endl;
+      }
+      task_mutex.unlock();
+      return task;
+    }
+    task_mutex.unlock();
     if (other_running >= best_threads || !stop_greedy || num_updates == 0) {
       while (true) {
-        if (stop || stop_print) {
-          return Task{{}, IS_STOP, 0, 0};
-        }
         task_mutex.lock();
         if (!free_tasks.empty()) {
           int seed = int(pnrg.rand_int(std::numeric_limits<int>::lowest(), std::numeric_limits<int>::max()));
@@ -2185,15 +2386,7 @@ public:
         task = Task{usages.node_usage_weights[id], id, seed, timout};
       } else {
         other_running++;
-        if (!optimal_pid_executed && is_try_optimal(problem)) {
-          int time_left_in_seconds = std::max<int>(int(total_seconds_running_time - (omp_get_wtime() - tic_global)) - 1,
-                                                   1);
-          optimal_finish_time = omp_get_wtime() + time_left_in_seconds - 1;
-          task = Task{best_weights, IS_OPTIMAL, seed, time_left_in_seconds};
-        } else {
-          task = Task{best_weights, IS_BEST, seed, timout};
-        }
-        optimal_pid_executed = true;
+        task = Task{best_weights, IS_BEST, seed, timout};
       }
       task_mutex.unlock();
       return task;
@@ -2201,22 +2394,27 @@ public:
   }
 
   void update_usage(const WCSP_result &wr, const Task &t) {
+    // Trace every completed weight batch with a unique round number.  The
+    // optimizer's bs.iterations advances only when a batch provides enough
+    // evidence to update weights, so it is not suitable as a convergence-axis
+    // label: consecutive one-sided batches would otherwise be merged.
+    trace_result("node", t.id, static_cast<int>(num_updates.load()) + 1, problem, wr);
     if (t.id >= 0) {
       update_intervall(problem, node_max_concurrent_usages, wr, t.id);
       results[t.id] = wr;
     }
     task_mutex.lock();
-    if (wr.gr.eval_result.cost == best_cost) {
+    if (is_feasible(problem, wr.gr) && wr.gr.eval_result.cost == best_cost) {
       if (++same_best >= 100) {
         stop = true;
         if (!is_try_optimal(problem)) {
-          request_graceful_stop();
+          save_exit();
         }
       }
     } else {
       same_best = 0;
     }
-    if (wr.gr.eval_result.max_usage_at_time <= problem.usage_limit) {
+    if (is_feasible(problem, wr.gr)) {
       if (wr.gr.eval_result.cost < best_cost) {
         best_cost = wr.gr.eval_result.cost;
         best_weights = t.weights;
@@ -2227,16 +2425,40 @@ public:
       completed++;
     } else {
       if (t.id == IS_OPTIMAL) {
-        bool is_found_optimal = omp_get_wtime() < optimal_finish_time;
-        if (is_found_optimal && best_cost == wr.gr.eval_result.cost) {
+        const bool is_proven_optimal = wr.toulbar_primal_bound >= 0.0
+            && wr.toulbar_dual_bound >= 0.0
+            && std::abs(wr.toulbar_primal_bound - wr.toulbar_dual_bound) < 0.5;
+        if (is_proven_optimal && best_cost == wr.gr.eval_result.cost) {
           stop = true;
-          request_graceful_stop();
+          save_exit();
         }
       }
       other_running--;
     }
     if (completed == num_usage_intervals && free_tasks.empty()) {
-      update_usages_func(problem, allowed, num_usage_intervals, usages, results, node_max_concurrent_usages, bs);
+      const Node_Round_Evidence evidence{
+          completion_coordinator != nullptr ? completion_coordinator->useful_count() : 0,
+          completion_coordinator != nullptr ? completion_coordinator->broken_count() : 0,
+          completion_coordinator != nullptr ? completion_coordinator->feasible_count() : 0,
+          completion_coordinator != nullptr ? completion_coordinator->finished_count() : completed};
+      // Reaching this branch already means the manager has received all seven
+      // task results. Empty or timed-out results are ignored by the updater,
+      // but must never prevent the round's valid results from updating weights.
+      update_usages_func(problem, allowed, num_usage_intervals, usages, results,
+                         node_max_concurrent_usages, bs);
+      {
+        std::lock_guard<std::mutex> output_lock(trace_mutex);
+        std::cout << "# NODE_ROUND iteration=" << (num_updates + 1)
+                  << " useful_results=" << evidence.useful
+                  << " required=" << num_usage_intervals
+                  << " broken_results=" << evidence.broken
+                  << " feasible_results=" << evidence.feasible
+                  << " finished_results=" << evidence.finished
+                  << " boundary_ready=" << (evidence.broken > 0 && evidence.feasible > 0 ? 1 : 0)
+                  << " weights_updated=1"
+                  << std::endl;
+      }
+      if (completion_coordinator != nullptr) completion_coordinator->reset();
       reinit_tasks();
       num_updates++;
       if (is_timeout) {
@@ -2257,7 +2479,7 @@ public:
   }
 
   bool is_stop() {
-    return stop || stop_print;
+    return stop;
   }
 
 private:
@@ -2284,7 +2506,7 @@ private:
   bool optimal_pid_executed = false;
   const double tic_global;
   const double total_seconds_running_time;
-  double optimal_finish_time = 0;
+  Continuous_Solve_Coordinator *completion_coordinator;
   Broken_State bs;
 
   void reinit_tasks() {
@@ -2294,6 +2516,301 @@ private:
     pnrg.shuffle_vector(free_tasks);
   }
 };
+
+std::vector<double> node_weights_from_time_multipliers(const Problem &problem,
+                                                        const std::vector<double> &multipliers) {
+  std::vector<double> prefix(multipliers.size() + 1, 0.0);
+  for (size_t t = 0; t < multipliers.size(); ++t) prefix[t + 1] = prefix[t] + multipliers[t];
+  std::vector<double> weights(problem.node_costs.ranges.size() - 1, 0.0);
+  for (size_t node = 0; node < weights.size(); ++node) {
+    weights[node] = prefix[problem.intervals[2 * node + 1]] - prefix[problem.intervals[2 * node]];
+  }
+  return weights;
+}
+
+long double certified_lagrangian_bound(const Problem &problem,
+                                       const std::vector<int64_t> &min_usages,
+                                       const std::vector<double> &multipliers,
+                                       const std::vector<double> &encoded_weights,
+                                       double encoded_dual_bound) {
+  if (encoded_dual_bound < 0) return -1.0L;
+
+  // The encoded unary is ceil(c_v + w_v (m_v - min_v)).  Rather than merely
+  // subtracting one per node, compute the maximum pointwise difference from the
+  // intended Lagrangian unary. This also covers floating-point error in the
+  // prefix-summed node weights.
+  std::vector<long double> prefix(multipliers.size() + 1, 0.0L);
+  for (size_t time = 0; time < multipliers.size(); ++time)
+    prefix[time + 1] = prefix[time] + static_cast<long double>(multipliers[time]);
+
+  long double rounding_correction = 0.0L;
+  long double shifted_constant =
+      -static_cast<long double>(problem.usage_limit) * prefix.back();
+  for (size_t node = 0; node < encoded_weights.size(); ++node) {
+    const long double exact_weight =
+        prefix[problem.intervals[2 * node + 1]] - prefix[problem.intervals[2 * node]];
+    shifted_constant += exact_weight * static_cast<long double>(min_usages[node]);
+    const int64_t begin = problem.node_costs.ranges[node];
+    const int64_t end = problem.node_costs.ranges[node + 1];
+    long double maximum_error = 0.0L;
+    for (int64_t strategy = begin; strategy < end; ++strategy) {
+      const int64_t usage_delta = problem.usages[strategy] - min_usages[node];
+      const double encoded_value = std::ceil(
+          static_cast<double>(problem.node_costs.strategies[strategy])
+          + encoded_weights[node] * static_cast<double>(usage_delta));
+      const long double intended_value =
+          static_cast<long double>(problem.node_costs.strategies[strategy])
+          + exact_weight * static_cast<long double>(usage_delta);
+      maximum_error = std::max(maximum_error,
+                               static_cast<long double>(encoded_value) - intended_value);
+    }
+    rounding_correction += maximum_error;
+  }
+
+  // One additional cost unit makes the conversion conservative with respect to
+  // the final long-double arithmetic and decimal serialization.
+  return static_cast<long double>(encoded_dual_bound)
+         - rounding_correction + shifted_constant - 1.0L;
+}
+
+struct Bundle_Plane {
+  long double intercept = 0.0L;
+  std::vector<int64_t> gradient;
+};
+
+long double bundle_plane_value(const Bundle_Plane &plane,
+                               const std::vector<double> &lambda) {
+  long double value = plane.intercept;
+  for (size_t t = 0; t < lambda.size(); ++t)
+    value += static_cast<long double>(plane.gradient[t])
+             * static_cast<long double>(lambda[t]);
+  return value;
+}
+
+Bundle_Plane make_bundle_plane(const Problem &problem, const Greedy_Result &gr) {
+  Bundle_Plane plane;
+  plane.intercept = static_cast<long double>(gr.eval_result.cost);
+  plane.gradient.resize(gr.eval_result.usage_at_time.size());
+  for (size_t t = 0; t < plane.gradient.size(); ++t)
+    plane.gradient[t] = gr.eval_result.usage_at_time[t] - problem.usage_limit;
+  return plane;
+}
+
+// Solve the proximal cutting-plane master through its simplex dual.  For
+// planes h_i(lambda) = a_i + g_i' lambda, the primal master is
+//
+//   max min_i h_i(lambda) - ||lambda-center||^2/(2*tau), lambda >= 0.
+//
+// Its dual has one simplex weight per plane. Frank--Wolfe is inexpensive here
+// because there are few planes, while a line-search derivative only costs one
+// pass over the time constraints. The returned multiplier vector is the exact
+// projected maximizer for the final convex combination of bundle planes.
+struct Bundle_Master_Result {
+  std::vector<double> lambda;
+  int iterations = 0;
+  long double gap = 0.0L;
+  long double tolerance = 0.0L;
+  bool converged = true;
+  std::string status = "empty";
+};
+
+Bundle_Master_Result proximal_bundle_candidate(const std::vector<double> &center,
+                                                double tau,
+                                                const std::vector<Bundle_Plane> &planes) {
+  if (planes.empty()) return {center, 0, 0.0L, 0.0L, true, "empty"};
+  const size_t plane_count = planes.size();
+  const size_t dimension = center.size();
+  std::vector<long double> simplex(plane_count, 1.0L / plane_count);
+  std::vector<long double> average_gradient(dimension, 0.0L);
+  long double average_intercept = 0.0L;
+  for (size_t i = 0; i < plane_count; ++i) {
+    average_intercept += simplex[i] * planes[i].intercept;
+    for (size_t t = 0; t < dimension; ++t)
+      average_gradient[t] += simplex[i] * static_cast<long double>(planes[i].gradient[t]);
+  }
+
+  std::vector<long double> candidate(dimension);
+  std::vector<long double> direction_gradient(dimension);
+  const long double master_tau = static_cast<long double>(tau);
+  Bundle_Master_Result result;
+  result.lambda.resize(dimension);
+  result.converged = false;
+  result.status = "IterationLimit";
+  if (!(tau > 0.0)) {
+    result.lambda = center;
+    result.status = "InvalidTau";
+    return result;
+  }
+
+  for (int master_iteration = 0; master_iteration < 48; ++master_iteration) {
+    for (size_t t = 0; t < dimension; ++t)
+      candidate[t] = std::max(0.0L, static_cast<long double>(center[t])
+                                    + master_tau * average_gradient[t]);
+
+    const long double average_value = average_intercept +
+        std::inner_product(average_gradient.begin(), average_gradient.end(),
+                           candidate.begin(), 0.0L);
+    size_t entering = 0;
+    long double entering_value = std::numeric_limits<long double>::max();
+    for (size_t i = 0; i < plane_count; ++i) {
+      long double value = planes[i].intercept;
+      for (size_t t = 0; t < dimension; ++t)
+        value += static_cast<long double>(planes[i].gradient[t]) * candidate[t];
+      if (value < entering_value) {
+        entering_value = value;
+        entering = i;
+      }
+    }
+    const long double fw_gap = std::max(0.0L, average_value - entering_value);
+    const long double tolerance = 1e-10L * std::max(1.0L, std::fabs(average_value));
+    result.iterations = master_iteration + 1;
+    result.gap = fw_gap;
+    result.tolerance = tolerance;
+    if (fw_gap <= tolerance) {
+      result.converged = true;
+      result.status = plane_count == 1 ? "AnalyticOnePlane" : "Converged";
+      break;
+    }
+
+    const long double direction_intercept = planes[entering].intercept - average_intercept;
+    for (size_t t = 0; t < dimension; ++t)
+      direction_gradient[t] = static_cast<long double>(planes[entering].gradient[t])
+                              - average_gradient[t];
+    auto directional_derivative = [&](long double step) {
+      long double derivative = direction_intercept;
+      for (size_t t = 0; t < dimension; ++t) {
+        const long double next_gradient = average_gradient[t] + step * direction_gradient[t];
+        const long double next_lambda = std::max(
+            0.0L, static_cast<long double>(center[t]) + master_tau * next_gradient);
+        derivative += direction_gradient[t] * next_lambda;
+      }
+      return derivative;
+    };
+
+    long double step = 1.0L;
+    if (directional_derivative(1.0L) > 0.0L) {
+      long double low = 0.0L;
+      long double high = 1.0L;
+      for (int line_iteration = 0; line_iteration < 24; ++line_iteration) {
+        const long double middle = (low + high) / 2.0L;
+        if (directional_derivative(middle) <= 0.0L) low = middle;
+        else high = middle;
+      }
+      step = (low + high) / 2.0L;
+    }
+    for (long double &weight: simplex) weight *= 1.0L - step;
+    simplex[entering] += step;
+    average_intercept += step * direction_intercept;
+    for (size_t t = 0; t < dimension; ++t)
+      average_gradient[t] += step * direction_gradient[t];
+  }
+
+  for (size_t t = 0; t < dimension; ++t)
+    result.lambda[t] = static_cast<double>(std::max(
+        0.0L, static_cast<long double>(center[t]) + master_tau * average_gradient[t]));
+  return result;
+}
+
+void add_bundle_plane(std::vector<Bundle_Plane> &planes, Bundle_Plane plane,
+                      const std::vector<double> &center, size_t maximum_planes = 24) {
+  planes.push_back(std::move(plane));
+  if (planes.size() <= maximum_planes) return;
+  // A high plane at the current center cannot define the lower envelope there.
+  // Retain the newly generated plane and discard the weakest older plane.
+  size_t discard = 0;
+  long double weakest_value = std::numeric_limits<long double>::lowest();
+  for (size_t i = 0; i + 1 < planes.size(); ++i) {
+    const long double value = bundle_plane_value(planes[i], center);
+    if (value > weakest_value) {
+      weakest_value = value;
+      discard = i;
+    }
+  }
+  planes.erase(planes.begin() + static_cast<std::ptrdiff_t>(discard));
+}
+
+void bundle_wcsp(const Problem &problem, const Greedy_Result &min_usage_rs, int global_seed,
+                 int timeout_start, double start_time, double total_time, int threads) {
+  const auto constants = make_usages_func(problem, 1, -1).first;
+  const Option_Helper option_helper(problem);
+  long double duration_sum = 0;
+  for (size_t node = 0; node + 1 < problem.node_costs.ranges.size(); ++node) {
+    duration_sum += problem.intervals[2 * node + 1] - problem.intervals[2 * node];
+  }
+  const double mean_duration = std::max(1.0, static_cast<double>(duration_sum /
+      static_cast<long double>(problem.node_costs.ranges.size() - 1)));
+  const std::string method = "bundle";
+#pragma omp parallel num_threads(threads)
+  {
+    const int worker = omp_get_thread_num();
+    const int worker_count = omp_get_num_threads();
+    Continuous_Solve_Coordinator worker_completion_coordinator(1);
+    const double exponent = worker_count == 1 ? 0.0
+        : -3.0 + 6.0 * static_cast<double>(worker) / static_cast<double>(worker_count - 1);
+    const double target_node_weight = std::pow(10.0, exponent);
+    const double rho = target_node_weight /
+                       (mean_duration * std::max(1.0, static_cast<double>(problem.usage_limit)));
+    // Mirror the node-penalty driver's logarithmic initial sweep. A uniform
+    // time multiplier of target_node_weight / mean_duration produces the
+    // requested node-level penalty for an average-duration node, while still
+    // retaining the true time-indexed Lagrangian formulation.
+    const double initial_time_multiplier = target_node_weight / mean_duration;
+    std::vector<double> lambda(problem.intervals_max, initial_time_multiplier);
+    std::vector<double> bundle_center = lambda;
+    std::vector<Bundle_Plane> bundle_planes;
+    double best_certified_bound = std::numeric_limits<double>::lowest();
+    int iteration = 0;
+
+    {
+      std::lock_guard<std::mutex> output_lock(trace_mutex);
+      std::cout << "# MULTIPLIER_INIT method=" << method
+                << " worker=" << worker
+                << " target_node_weight=" << target_node_weight
+                << " initial_time_multiplier=" << initial_time_multiplier
+                << " mean_duration=" << mean_duration
+                << std::endl;
+    }
+
+    while (!stop_print && total_time - (omp_get_wtime() - start_time) > 1.2) {
+      ++iteration;
+      const std::vector<double> weights = node_weights_from_time_multipliers(problem, lambda);
+      const int remaining = std::max(1, static_cast<int>(
+          total_time - (omp_get_wtime() - start_time) - EXACT_RETURN_MARGIN_SECONDS));
+      worker_completion_coordinator.reset();
+      WCSP_result result = compute_deep_greedy_wcsp_forked(
+          problem, min_usage_rs, global_seed + worker * 1009 + iteration,
+          false, start_time, total_time, constants.min, weights,
+          Processes_Running{100 + worker, worker_count}, remaining, option_helper,
+          &worker_completion_coordinator, worker, std::min(timeout_start, remaining));
+      if (result.gr.chosen_strategies.empty()) continue;
+      result.dual_bound = static_cast<double>(certified_lagrangian_bound(
+          problem, constants.min, lambda, weights, result.dual_bound));
+      Bundle_Plane linear_bundle_plane = make_bundle_plane(problem, result.gr);
+      trace_result(method, worker, iteration, problem, result);
+
+      if (result.dual_bound > best_certified_bound) {
+        best_certified_bound = result.dual_bound;
+        bundle_center = lambda;
+      }
+      add_bundle_plane(bundle_planes, std::move(linear_bundle_plane), bundle_center);
+      Bundle_Master_Result master = proximal_bundle_candidate(
+          bundle_center, rho, bundle_planes);
+      lambda = std::move(master.lambda);
+      {
+        std::lock_guard<std::mutex> output_lock(trace_mutex);
+        std::cout << "# BUNDLE_MASTER method=" << method
+                  << " worker=" << worker
+                  << " iteration=" << iteration
+                  << " master_iterations=" << master.iterations
+                  << " gap=" << static_cast<double>(master.gap)
+                  << " tolerance=" << static_cast<double>(master.tolerance)
+                  << " converged=" << master.converged
+                  << " status=" << master.status
+                  << std::endl;
+      }
+    }
+  }
+}
 
 void greedy_wcsp(const Problem &problem, const Greedy_Result &min_usage_rs, int global_seed, int timout_start, double tic_global,
                  const double total_seconds_running_time, int num_of_process_forks) {
@@ -2305,26 +2822,27 @@ void greedy_wcsp(const Problem &problem, const Greedy_Result &min_usage_rs, int 
     num_other_treads = std::max(num_other_treads, 1);
   }
   int manager_id = 1; // if id == 0 then no randomness in initialization of weights (we want randomness)
+  Continuous_Solve_Coordinator completion_coordinator(num_usage_intervals);
   Usage_Manager usage_manager(problem, num_usage_intervals, num_other_treads, global_seed, timout_start, manager_id,
-                              tic_global, total_seconds_running_time);
+                              tic_global, total_seconds_running_time, &completion_coordinator);
   const Const_Data &limits = usage_manager.limits();
   const Option_Helper option_helper(problem);
 
 #pragma omp parallel num_threads(num_of_process_forks)
   {
     while (true) {
-      if (usage_manager.is_stop()) {
-        break;
-      }
       WCSP_result result;
       int pid = omp_get_thread_num();
       Task task = usage_manager.get_task();
-      if (task.id == IS_STOP || usage_manager.is_stop()) {
-        break;
-      }
       Processes_Running process_info{task.id, omp_get_num_threads()};
       if (task.id >= 0) { // for tuning weights it is good to have the same seed for the solver
         task.seed = global_seed;
+      }
+      const int base_task_timeout = task.timeout;
+      if (task.id >= 0) {
+        task.timeout = std::max(1, static_cast<int>(
+            total_seconds_running_time - (omp_get_wtime() - tic_global)
+            - EXACT_RETURN_MARGIN_SECONDS));
       }
       result = compute_deep_greedy_wcsp_forked(problem, min_usage_rs, task.seed,
                                                task.id == IS_BEST, tic_global,
@@ -2333,7 +2851,10 @@ void greedy_wcsp(const Problem &problem, const Greedy_Result &min_usage_rs, int 
                                                task.weights,
                                                process_info,
                                                task.timeout,
-                                               option_helper);
+                                               option_helper,
+                                               task.id >= 0 ? &completion_coordinator : nullptr,
+                                               task.id,
+                                               base_task_timeout);
       usage_manager.update_usage(result, task);
       if (usage_manager.is_stop()) {
         break;
@@ -2344,7 +2865,7 @@ void greedy_wcsp(const Problem &problem, const Greedy_Result &min_usage_rs, int 
 
 struct CmdOptions {
   std::string problemPath;
-  std::string solutionOutputPath;
+  std::string method = "node";
   double timeout = 60;
   int seed = 1;
   int solver_timeout_start = 12;
@@ -2374,8 +2895,8 @@ void printHelp(const char *progName) {
             << "  -s <seed>              Set the seed value (default: 1)\n"
             << "  -t <timeoutWCSP>       Set the timeout in seconds for internal WCSP solver (default: 12)\n"
             << "  -j <numForks>          Set the number of forks for parallelism (default: 8)\n"
+            << "  -m, --method <name>    Optimizer: node or bundle (default: node)\n"
             << "  -q                     Quiet mode (do not print node strategies)\n"
-            << "  --solution-out <path>  Atomically write the best solution as JSON\n"
             << "  \n"
             << "Usage Examples:\n"
             << "  ./" << exeName << " -q example.json\n"
@@ -2391,25 +2912,25 @@ CmdOptions parseCommandLine(int argc, char *argv[]) {
     if (arg == "-h") {
       printHelp(argv[0]);
       std::exit(EXIT_SUCCESS);
+    } else if (arg == "--solution-out") {
+      if (++i >= argc) throw std::invalid_argument("Missing --solution-out path");
+      solution_output_path = argv[i];
     } else if (arg == "-q") {
       opts.silent = true;
-    } else if (arg == "--solution-out") {
-      if (++i >= argc) {
-        std::cerr << "Error: Missing value for --solution-out.\n";
-        printHelp(argv[0]);
-        std::exit(EXIT_FAILURE);
-      }
-      opts.solutionOutputPath = argv[i];
-    } else if (arg == "-s" || arg == "-t" || arg == "-j") {
+    } else if (arg == "-s" || arg == "-t" || arg == "-j" || arg == "-m" || arg == "--method") {
       if (++i >= argc) {
         std::cerr << "Error: Missing value for " << arg << ".\n";
         printHelp(argv[0]);
         std::exit(EXIT_FAILURE);
       }
-      const int value = std::atoi(argv[i]);
-      if (arg == "-s") opts.seed = value;
-      else if (arg == "-t") opts.solver_timeout_start = value;
-      else opts.numForks = value;
+      if (arg == "-m" || arg == "--method") {
+        opts.method = argv[i];
+      } else {
+        const int value = std::atoi(argv[i]);
+        if (arg == "-s") opts.seed = value;
+        else if (arg == "-t") opts.solver_timeout_start = value;
+        else opts.numForks = value;
+      }
     } else if (!arg.empty() && arg[0] == '-') {
       std::cerr << "Error: Unknown option " << arg << ".\n";
       printHelp(argv[0]);
@@ -2435,6 +2956,11 @@ CmdOptions parseCommandLine(int argc, char *argv[]) {
       std::cerr << "Error: Invalid timeout value " << positional[1] << ".\n";
       std::exit(EXIT_FAILURE);
     }
+  }
+  if (opts.method != "node" && opts.method != "bundle") {
+    std::cerr << "Error: Unknown method " << opts.method
+              << ". Expected node or bundle.\n";
+    std::exit(EXIT_FAILURE);
   }
   return opts;
 }
@@ -2463,12 +2989,12 @@ int main(int argc, char *argv[]) {
     exit(1);
   }
   bool is_print_vector = !options.silent;
-  std::string path = options.problemPath;
-  solution_output_path = options.solutionOutputPath;
+  active_method = options.method;
   solution_seed = global_seed;
   solution_num_forks = num_of_process_forks;
   solution_wcsp_timeout_seconds = solver_timout_start;
   solution_total_timeout_seconds = total_seconds_running_time;
+  std::string path = options.problemPath;
 
   tic_global = omp_get_wtime();
 
@@ -2478,30 +3004,32 @@ int main(int argc, char *argv[]) {
   std::cout << get_problem_metrics_str(problem) << std::endl;
 
   const Greedy_Result min_usage_rs = get_min_resource_solution(problem);
-  best_solution = min_usage_rs;
+  best_solution = {};
+  best_solution.eval_result.max_usage_at_time = std::numeric_limits<int64_t>::max();
+  best_solution.eval_result.cost = std::numeric_limits<__int128_t>::max();
+  best_solution.eval_result.hard_violations = std::numeric_limits<int64_t>::max();
+  if (is_feasible(problem, min_usage_rs)) {
+    best_solution = min_usage_rs;
+  }
+  // An explicitly supplied compiler incumbent must satisfy the same constraints.
   if (!problem.initial_solution.empty()) {
-    Greedy_Result compiler_incumbent{
-        problem.initial_solution,
-        eval_solution(problem, problem.initial_solution)};
-    if (compiler_incumbent.eval_result.max_usage_at_time <=
-            problem.usage_limit &&
-        compiler_incumbent.eval_result.cost < best_solution.eval_result.cost) {
-      best_solution = std::move(compiler_incumbent);
-      best_pid = -1;
-      std::cout << "# Compiler incumbent: objective "
-                << best_solution.eval_result.cost << ", peak usage "
-                << best_solution.eval_result.max_usage_at_time << "\n";
-    } else if (compiler_incumbent.eval_result.max_usage_at_time >
-               problem.usage_limit) {
-      std::cout << "# Compiler incumbent rejected: peak usage "
-                << compiler_incumbent.eval_result.max_usage_at_time << " > "
-                << problem.usage_limit << "\n";
+    if (problem.initial_solution.size() + 1 != problem.node_costs.ranges.size()) {
+      throw std::invalid_argument("Invalid initial_solution size");
+    }
+    std::vector<int> choices;
+    for (size_t i = 0; i < problem.initial_solution.size(); ++i) {
+      auto index = problem.initial_solution[i];
+      if (index < 0 || index >= problem.node_costs.ranges[i+1] - problem.node_costs.ranges[i]) {
+        throw std::invalid_argument("Invalid initial_solution index");
+      }
+      choices.push_back(index);
+    }
+    Greedy_Result seed{choices, eval_solution(problem, choices)};
+    if (is_feasible(problem, seed) && seed.eval_result.cost <= best_solution.eval_result.cost) {
+      best_solution = std::move(seed);
     }
   }
-  if (!write_solution_file(best_solution, "feasible", /*proven_optimal=*/false,
-                           omp_get_wtime() - tic_global)) {
-    return EXIT_FAILURE;
-  }
+  initialize_shared_best_cost(best_solution.eval_result.cost);
   print_and_exit_invalid_max_usage(problem.usage_limit, min_usage_rs.eval_result.max_usage_at_time);
 
   double max_seconds_left = total_seconds_running_time - (omp_get_wtime() - tic_global) - 0.1;
@@ -2510,17 +3038,18 @@ int main(int argc, char *argv[]) {
   std::thread back_ground_greedy_thread(back_ground_greedy, std::ref(problem), std::ref(min_usage_rs), 10000,
                                         max_seconds_left, 1, global_seed);
 
-  greedy_wcsp(problem, min_usage_rs, global_seed, solver_timout_start, tic_global, total_seconds_running_time, num_of_process_forks);
+  if (options.method == "node") {
+    greedy_wcsp(problem, min_usage_rs, global_seed, solver_timout_start, tic_global,
+                total_seconds_running_time, num_of_process_forks);
+  } else {
+    bundle_wcsp(problem, min_usage_rs, global_seed, solver_timout_start, tic_global,
+                total_seconds_running_time, num_of_process_forks);
+  }
 
   std::this_thread::sleep_for(std::chrono::milliseconds(110));
   stop_print = true;
   print_solution_thread.join();
   back_ground_greedy_thread.join();
-  best_solution_mutex.lock();
-  const bool wrote_solution =
-      write_solution_file(best_solution, "feasible", /*proven_optimal=*/false,
-                          omp_get_wtime() - tic_global);
-  best_solution_mutex.unlock();
-  if (!wrote_solution) return EXIT_FAILURE;
+  publish_solution();
   return 0;
 }

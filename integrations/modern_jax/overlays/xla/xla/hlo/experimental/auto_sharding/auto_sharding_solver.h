@@ -56,6 +56,7 @@ struct AutoShardingSolverParams {
   std::optional<double> overbudget_coeff;
   std::vector<int64_t> s_hint;
   bool shave_strategies = false;
+  int num_workers = 32;
   absl::Duration solver_timeout = absl::InfiniteDuration();
 };
 

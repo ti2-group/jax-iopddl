@@ -6,6 +6,9 @@
  */
 
 #include "tb2solver.hpp"
+#ifdef IOPDDL_BOUNDS
+extern void reportBound(Cost, const char*, int = 0);
+#endif
 #include "core/tb2vac.hpp"
 #include "core/tb2domain.hpp"
 #include "core/tb2globalwcsp.hpp"
@@ -1450,6 +1453,9 @@ void Solver::initGap(Cost newLb, Cost newUb)
 {
     initialLowerBound = newLb;
     globalLowerBound = newLb;
+#ifdef IOPDDL_BOUNDS
+    if (Store::getDepth() == 0) reportBound(globalLowerBound - wcsp->getNegativeLb(), "root");
+#endif
     globalUpperBound = newUb;
     initialDepth = Store::getDepth();
 }
@@ -1461,6 +1467,9 @@ void Solver::showGap(Cost newLb, Cost newUb)
     if (newUb > initialLowerBound && Store::getDepth() == initialDepth) {
         int oldgap = (int)(100. - 100. * (globalLowerBound - initialLowerBound) / (globalUpperBound - initialLowerBound));
         globalLowerBound = MAX(globalLowerBound, newLb);
+#ifdef IOPDDL_BOUNDS
+        if (Store::getDepth() == 0) reportBound(globalLowerBound - wcsp->getNegativeLb(), "hbfs");
+#endif
         globalUpperBound = MIN(globalUpperBound, newUb);
         int newgap = (int)(100. - 100. * (globalLowerBound - initialLowerBound) / (globalUpperBound - initialLowerBound));
         if (ToulBar2::verbose >= 0 && newgap < oldgap) {

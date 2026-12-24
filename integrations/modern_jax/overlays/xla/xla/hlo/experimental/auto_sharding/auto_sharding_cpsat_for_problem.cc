@@ -143,6 +143,13 @@ absl::StatusOr<AutoShardingSolverOutput> SolveAndExtractSolution(
     LOG(WARNING) << "Solver timeout; no solution was produced";
     return absl::InternalError("Solver timed out.");
   }
+  // OR-Tools can also return extended response codes (e.g. invalid
+  // solver parameters). Never read solution_value() without an incumbent.
+  if (status != operations_research::MPSolver::OPTIMAL &&
+      status != operations_research::MPSolver::FEASIBLE) {
+    return absl::InternalError(absl::StrCat(
+        "CP-SAT returned no solution, MPSolver status ", static_cast<int>(status)));
+  }
   if (status != operations_research::MPSolver::OPTIMAL) {
     LOG(WARNING) << "Solver timeout; moving forward with a suboptimal solution";
   } else {
@@ -391,13 +398,13 @@ absl::StatusOr<AutoShardingSolverOutput> FormulateAndSolveMIPFromProblem(
   const std::vector<iopddl::Edge> deduplicated_edges =
       GetDeduplicatedEdges(problem);
   const size_t num_edges = deduplicated_edges.size();
-  const int num_workers = 32;
+  const int num_workers = params.num_workers;
   // SAT or SCIP
 #ifdef PLATFORM_GOOGLE
   std::unique_ptr<MPSolver> solver(MPSolver::CreateSolver("SAT"));
 #else
   std::unique_ptr<MPSolver> solver(
-      std::make_unique<MPSolver>("", MPSolver::SCIP_MIXED_INTEGER_PROGRAMMING));
+      std::make_unique<MPSolver>("", MPSolver::SAT_INTEGER_PROGRAMMING));
 #endif
   CHECK(solver);
   solver->MutableObjective()->SetMinimization();
@@ -421,9 +428,9 @@ absl::StatusOr<AutoShardingSolverOutput> FormulateAndSolveMIPFromProblem(
         solver->SetTimeLimit(params.solver_timeout);
       }
     }
-    solver->SetSolverSpecificParametersAsString(solver_parameter_str);
-  } else if (params.solver_timeout != absl::InfiniteDuration()) {
-    solver->SetTimeLimit(params.solver_timeout);
+    if (!solver->SetSolverSpecificParametersAsString(solver_parameter_str)) {
+      return absl::InvalidArgumentError("CP-SAT rejected solver parameters");
+    }
   }
   // Create variables
   std::vector<std::vector<MPVariable*>> s(problem.nodes.size());

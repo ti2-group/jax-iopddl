@@ -1,5 +1,6 @@
 """CPU checks for the installed package and the calibration cache."""
 
+import json
 import os
 from types import SimpleNamespace
 import tempfile
@@ -34,6 +35,21 @@ class OptimizerTests(unittest.TestCase):
                 ),
             )
         )
+
+    def test_node_memory_with_legacy_plugins(self):
+        optimizer = SimpleNamespace(
+            mesh=(2,), jax_mesh=SimpleNamespace(devices=SimpleNamespace(
+                flat=[SimpleNamespace(id=i) for i in range(2)])),
+            crosscut_file=None, fused_int8=False, timeout=60, forks=8, seed=8,
+            memory_budget=1024, _config={},
+        )
+        with patch("jax_iopddl.optimizer._solver_binary", return_value="/solver"):
+            for solver in ("iopddl", "cp_sat"):
+                optimizer.solver = solver
+                options = io.Optimizer._options(optimizer, self.model, Path("/dump"))
+                env = json.loads(options["iopddl_request"])
+                self.assertEqual(env["XLA_AUTO_SHARDING_MODEL_RESHARDING_MEMORY"], "0")
+                self.assertEqual(env["XLA_AUTO_SHARDING_MEMORY_BUDGET_BYTES"], "1024")
 
     def test_auto_cache(self):
         with (

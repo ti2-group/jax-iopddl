@@ -107,5 +107,7 @@ jobs:
           JAX_PLATFORMS=cpu smoke/bin/python -c 'import jax; print(jax.__version__, jax.devices())'
           export PATH="$PWD/smoke/bin:$PATH" JAX_PLATFORMS=cpu
           python source/tests/test_api.py
+          python source/tests/test_crosscuts.py "$PWD/smoke/bin/iopddl"
+          jax-iopddl-crosscuts --help
           python source/tests/test_solver_protocol.py "$PWD/smoke/bin/iopddl" source/tests/data
           test -x smoke/bin/jax-iopddl-int8

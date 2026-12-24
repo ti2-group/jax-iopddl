@@ -5,6 +5,9 @@
  */
 
 #include "tb2wcsp.hpp"
+#ifdef IOPDDL_BOUNDS
+extern void reportBound(Cost, const char*, int = 0);
+#endif
 #include "tb2enumvar.hpp"
 #include "tb2intervar.hpp"
 #include "tb2binconstr.hpp"
@@ -5548,14 +5551,14 @@ void WCSP::propagateTRWS()
         Constraint* ctr = getCtr(i);
         if (ctr->connected() && ctr->isBinary()) {
             BinaryConstraint* binctr = static_cast<BinaryConstraint*>(ctr);
-            binctr->trwsM.clear();
+            std::fill(binctr->trwsM.begin(), binctr->trwsM.end(), MIN_COST);
         }
     }
     for (int i = 0; i < elimBinOrder; i++) {
         Constraint* ctr = elimBinConstrs[i];
         if (ctr->connected()) {
             BinaryConstraint* binctr = static_cast<BinaryConstraint*>(ctr);
-            binctr->trwsM.clear();
+            std::fill(binctr->trwsM.begin(), binctr->trwsM.end(), MIN_COST);
         }
     }
 
@@ -5578,7 +5581,7 @@ void WCSP::propagateTRWS()
                         Constraint* constraint = (*iter).constr;
                         if (constraint->isBinary()) {
                             BinaryConstraint* binctr = static_cast<BinaryConstraint*>(constraint);
-                            thetaHat[j] += binctr->trwsM[j];
+                            thetaHat[j] += binctr->trwsM.at(j);
                         }
                     }
                     delta = min<Cost>(delta, thetaHat[j]);
@@ -5607,7 +5610,7 @@ void WCSP::propagateTRWS()
                                 tmpM[k] = numeric_limits<Cost>::max();
                                 for (EnumeratedVariable::iterator sIter = s->begin(); sIter != s->end(); ++sIter) {
                                     unsigned int j = s->toIndex(*sIter);
-                                    tmpM[k] = min<Cost>(tmpM[k], (Cost)(truncl(s->getTRWSGamma() * thetaHat[j])) - binctr->trwsM[j] + getCost(j, k));
+                                    tmpM[k] = min<Cost>(tmpM[k], (Cost)(truncl(s->getTRWSGamma() * thetaHat[j])) - binctr->trwsM.at(j) + getCost(j, k));
                                 }
                                 delta = min<Cost>(delta, tmpM[k]);
                             }
@@ -5615,7 +5618,7 @@ void WCSP::propagateTRWS()
                             if (delta != MIN_COST) {
                                 for (EnumeratedVariable::iterator tIter = t->begin(); tIter != t->end(); ++tIter) {
                                     unsigned int k = t->toIndex(*tIter);
-                                    binctr->trwsM[k] -= delta;
+                                    binctr->trwsM.at(k) -= delta;
                                 }
                                 ebound += delta;
                             }
@@ -5624,6 +5627,16 @@ void WCSP::propagateTRWS()
                 }
             }
         }
+#ifdef IOPDDL_BOUNDS
+        // Each directed edge sends the minimum residual cost after
+        // allocating at most the normalized unary contribution. A full
+        // pass cancels incoming messages and leaves nonnegative residuals.
+        // Never expose partial passes or subproblem bounds from a branch.
+        if (Store::getDepth() == 0) {
+            reportBound(std::min(getLb() + ebound, getUb()) - getNegativeLb(), "trws",
+                            2 * nIteration + (forwardPass ? 1 : 2));
+        }
+#endif
         // step 3: compute ub
         if ((!forwardPass) && (ToulBar2::trwsNIterComputeUb > 0) && (nIteration > 0) && (nIteration % ToulBar2::trwsNIterComputeUb == 0)) {
             for (unsigned int i = 0; i < numberOfVariables(); ++i) {
@@ -5639,7 +5652,7 @@ void WCSP::propagateTRWS()
                                 BinaryConstraint* binctr = static_cast<BinaryConstraint*>(constraint);
                                 EnumeratedVariable* t = static_cast<EnumeratedVariable*>(binctr->getVarDiffFrom(s));
                                 if (rank[s->wcspIndex] < rank[t->wcspIndex]) {
-                                    cost += binctr->trwsM[j];
+                                    cost += binctr->trwsM.at(j);
                                 } else {
                                     cost += binctr->getCost(s, t, *sIter, bestPrimalVal[t->wcspIndex]);
                                 }
@@ -5705,7 +5718,7 @@ void WCSP::propagateTRWS()
                         if (ranks[0][s->wcspIndex] < ranks[0][t->wcspIndex]) {
                             for (EnumeratedVariable::iterator sIter = s->begin(); sIter != s->end(); ++sIter) {
                                 unsigned int j = s->toIndex(*sIter);
-                                binctr->projectTRWS(s, *sIter, binctr->trwsM[j]);
+                                binctr->projectTRWS(s, *sIter, binctr->trwsM.at(j));
                             }
                         }
                     }
@@ -5750,7 +5763,7 @@ void WCSP::propagateTRWS()
                             }
                             binctr->trwsM = tmpM;
                             for (EnumeratedVariable::iterator tIter = t->begin(); tIter != t->end(); ++tIter) {
-                                binctr->projectTRWS(t, *tIter, binctr->trwsM[t->toValue(*tIter)]);
+                                binctr->projectTRWS(t, *tIter, binctr->trwsM.at(t->toIndex(*tIter)));
                             }
                             minCost = binctr->normalizeTRWS();
                             delta += minCost;
@@ -6041,6 +6054,10 @@ void WCSP::propagate(bool fromscratch)
                     EAC1.clear();
                 if (ToulBar2::vac && (ToulBar2::trwsAccuracy < 0) && (!CSP(getLb(), getUb()) || !knapsackList.empty())) {
                     vac->propagate(); // VAC requires soft AC
+#ifdef IOPDDL_BOUNDS
+                    // Pass 3 has completed and the temporary store is restored.
+                    if (Store::getDepth() == 0) reportBound(getLb() - getNegativeLb(), "vac");
+#endif
                 }
             } while (ToulBar2::vac && (!CSP(getLb(), getUb()) || !knapsackList.empty()) && !vac->isVAC());
         } while (objectiveChanged || !NC.empty() || !IncDec.empty()
