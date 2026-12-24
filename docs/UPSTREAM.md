@@ -7,6 +7,7 @@
 | Keep | Guard the deduction in XLA's rematerialization tracker | A producer may have a dead output and a live output. CountFreedMemory already deducted the dead one. Test IsCurrentlyLive before clearing the user count, then retain all user-list, buffer and remapping updates. This matches candidate scoring. |
 | Keep | Node lifetimes, resolved donation aliases, time costs and forbidden pairs | These encode the original resource and compatibility constraints. A converted or communicated tensor may take time even when there is no edge memory charge. |
 | Remove | Blanket extension of entry parameters | Pinned HloLiveRange already starts parameters at computation entry and keeps read-only entry values to schedule end. Respect alias normalization and the existing union of resolved donation intervals. The two-A6000 SFT export is byte-identical with and without the override. |
+| Fix | Single-array donation in restored XLA | A direct array result has an empty output shape index. Resolve it to the root and use GetSubStrategyGroup for both sides. The previous tuple-only lookup aborted before the solver. Flat tuple results still select their indexed leaf. |
 | Adapt | Repeated-role crosscuts | Optional equality stars, disabled by default. Generate from the current untied graph and pre-sharding HLO. Preserve all occurrence prices, intervals and usages. |
 | Exclude | Native binary guard, alternate solvers and workload heuristics | No binary editing, auxiliary edge-memory nodes, segment tree, replicated-weight or layout surcharges, FP32/BF16 gap extensions, workspace reserve, backward gather guard, objective cutoffs, incumbent filters or forced latency-hiding scheduler. No new warm starts. |
 
@@ -39,7 +40,7 @@ unset XLA_AUTO_SHARDING_CROSSCUT_FILE
 
 For isolated API compilation pass `crosscut_file="exact.links"` to Optimizer or its replace method. The default is untied. Use a fixed calibration and refine="never" when replaying. Changing the calibration, graph, memory budget or domain order can invalidate the file. The first line is the complete untied compiler export, followed by a count and pairs of zero-based leader IDs. XLA checks the entire export byte for byte before applying any links. The file contains model metadata and prices. Keep it with the original artifacts. Use the shared sparse node-cost file before backend selection for matched INT8 comparisons. A downstream repricing wrapper changes prices after crosscut matching.
 
-The CLI follows Ara's parameter and weight-linked dot anchors through unambiguous operand paths. It skips ambiguous layer assignments, tuple and loop boundaries, constants, high fan-out destinations and ambiguous ordered domains. Match the opcode, shape, phase, frame, attributes and ordered input and output layouts after normalizing source numbers. By default the layer pattern captures a number in model_layers_N_ and the layer period is two. Supply --layer-pattern with one numeric capture for another naming scheme. Exact also requires equal unary costs and incident tables aligned by direction, peer opcode and peer strategies. Relaxed drops price equality. Use --mode relaxed --period 1 for across-parity matching. The Python functions jax_iopddl.crosscuts.match and write_crosscuts also accept user-defined roles and generated stars respectively. Regenerate per mesh. Never reuse historical operator indices.
+The CLI follows Ara's parameter and weight-linked dot anchors through unambiguous operand paths. It skips ambiguous layer assignments, tuple and loop boundaries, constants, high fan-out destinations and ambiguous ordered domains. Match the opcode, shape, phase, frame, attributes and ordered input and output layouts after normalizing source numbers. By default the layer pattern captures a number in model_layers_N_ and the layer period is two. Supply --layer-pattern with one numeric capture for another naming scheme. Exact also requires equal unary costs and incident tables aligned by direction, peer opcode and peer strategies. Relaxed drops price equality. Use --mode relaxed --period 1 for across-parity matching. The Python functions jax_iopddl.crosscuts.match and write_crosscuts also accept user-defined roles and generated stars respectively. On the original Ara eight-V100 training export all 13,179 exact and 13,229 relaxed pairs match the archived lists. Relaxed period 1 produces 13,521 links. Regenerate per mesh. Never reuse historical operator indices.
 
 ## Source inventory
 
@@ -50,3 +51,19 @@ The CLI follows Ara's parameter and weight-linked dot anchors through unambiguou
 * [JAX a25d587](https://github.com/jax-ml/jax/tree/a25d587e56fadc2025408c233776eb359e8f35b7) forwards auto-SPMD build options and supports the isolated Python compiler request. The API supplies automatic topology-aware calibration, caching, optional refinement and reporting. CUDA compatibility includes cuSOLVER feature guards, CCCL, CUPTI and runtime build adjustments, an NCCL runtime version check before native all-to-all and C++ tuple forwarding compatibility.
 
 The exact sources are in integrations/modern_jax/overlays. To audit a prepared tree run git diff HEAD in the JAX checkout and git diff in XLA (the restore is staged), then inspect untracked overlay files in both. The preparation script applies the tracker patch separately. Cached inputs include both the patch and snapshots.
+
+
+## Regression checks
+
+Run the following from the wheel checkout after installing into a fresh environment. The first three commands run on CPU. The last three need two GPUs. The external native executable is optional and can be passed as a second path to check_crosscuts.py via its JSON adapter.
+
+```bash
+python tests/test_api.py
+python tests/test_solver_protocol.py "$(command -v iopddl)" tests/data
+python tests/test_crosscuts.py "$(command -v iopddl)"
+python tests/check_builtin_cpsat.py
+python tests/check_crosscuts.py "$(command -v iopddl)"
+python tests/check_donation.py
+```
+
+The native test is RecomputeAndCompressHloRematerializationTest.RematTupleDoesNotReleaseDeadOutputTwice in //xla/hlo/transforms/simplifiers:hlo_rematerialization_test. When running it from JAX as an external target, use the GoogleTest status-macro patch listed in XLA's MODULE.bazel. Bazel ignores dependency module overrides. In the local verification, a private copy of JAX's resolved GoogleTest 1.17.0 with that patch was supplied through --override_repository=googletest+=PATH. The test-only override is unnecessary for wheel compilation.

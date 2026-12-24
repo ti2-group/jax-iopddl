@@ -1723,7 +1723,7 @@ AliasMap BuildAliasMap(const HloModule* module,
     CHECK_LT(alias.parameter_index.size(), 2)
         << "Do not support alias parameter index that is larger than 1D: "
         << alias.ToString();
-    CHECK_EQ(output_index.size(), 1)
+    CHECK_LE(output_index.size(), 1)
         << "Do not support alias with output_index that is larger than 1D: "
         << output_index.ToString();
     if (!alias.parameter_index.empty()) {
@@ -1742,7 +1742,10 @@ AliasMap BuildAliasMap(const HloModule* module,
   alias_config.ForEachAlias([&](const ShapeIndex& output_index,
                                 const HloInputOutputAliasConfig::Alias& alias) {
     // We skip some checks here as they have been performed above already.
-    const HloInstruction* dst_ins = output_tuple->operand(output_index.front());
+    // A single array result aliases the root itself (empty shape index).
+    const HloInstruction* dst_ins = output_index.empty()
+                                        ? output_tuple
+                                        : output_tuple->operand(output_index.front());
     HloInstruction* src_ins = nullptr;
     if (alias.parameter_index.empty()) {
       src_ins = parameter_instructions[alias.parameter_number];
@@ -1800,26 +1803,14 @@ AliasSet BuildAliasSet(const HloModule* module,
     CHECK_LT(alias.parameter_index.size(), 2)
         << "Do not support alias parameter index that is larger than 1D: "
         << alias.ToString();
-    CHECK_EQ(output_index.size(), 1)
+    CHECK_LE(output_index.size(), 1)
         << "Do not support alias with output_index that is larger than 1D: "
         << output_index.ToString();
 
     HloInstruction* param_ins = parameter_instructions[alias.parameter_number];
-    if (alias.parameter_index.empty()) {
-      traverse_tuple_alias(strategy_map.at(param_ins).get(),
-                           strategy_map.at(output_tuple)
-                               ->GetChildren()[output_index.front()]
-                               .get());
-    } else {
-      // parameter_instructions[alias.parameter_number] is a tuple.
-      // alias.parameter_index.size() == 1 per the CHECK_LT statement.
-      traverse_tuple_alias(strategy_map.at(param_ins)
-                               ->GetChildren()[alias.parameter_index.front()]
-                               .get(),
-                           strategy_map.at(output_tuple)
-                               ->GetChildren()[output_index.front()]
-                               .get());
-    }
+    traverse_tuple_alias(
+        strategy_map.at(param_ins)->GetSubStrategyGroup(alias.parameter_index),
+        strategy_map.at(output_tuple)->GetSubStrategyGroup(output_index));
   });
 
   // Uses the same sharding spec for while loop and conditional related
