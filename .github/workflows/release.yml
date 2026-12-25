@@ -1,13 +1,42 @@
-name: IOPDDL CUDA wheel build probe
+name: Release JAX IOPDDL
 on:
   push:
-    branches: [main]
-  workflow_dispatch:
+    tags: ['v[0-9]*']
 permissions:
   contents: read
 
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - id: check
+        name: Check that the release tag matches the package version
+        run: |
+          python -m pip install packaging
+          python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+          from packaging.version import Version
+
+          tag = os.environ['GITHUB_REF_NAME']
+          version = Version(tomllib.loads(Path('pyproject.toml').read_text())['project']['version'])
+          if Version(tag) != version:
+              raise SystemExit(f'Tag {tag} does not match package version {version}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'prerelease={str(version.is_prerelease).lower()}', file=output)
+          PY
+
   native:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -19,6 +48,7 @@ jobs:
       cuda: ${{ matrix.cuda }}
 
   python:
+    needs: version
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -39,6 +69,7 @@ jobs:
           retention-days: 7
 
   solver:
+    needs: version
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -47,10 +78,12 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - run: |
+      - name: Build, test and tag the static solver wheel for PyPI
+        run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DIOPDDL_STATIC_SOLVER=ON
           cmake --build build -j 4
           ctest --test-dir build --output-on-failure
+          python -m pip install wheel twine
           python -m pip wheel --no-deps . -w dist
           unzip -p dist/jax_iopddl-*.whl '*/scripts/iopddl' > wheel-solver
           cmp build/iopddl wheel-solver
@@ -59,6 +92,9 @@ jobs:
             cat elf.txt
             exit 1
           fi
+          # The packaged solver is statically linked and has no shared library dependencies.
+          python -m wheel tags --remove --platform-tag manylinux_2_28_x86_64 dist/jax_iopddl-*-linux_x86_64.whl
+          python -m twine check --strict dist/*.whl
       - uses: actions/upload-artifact@v6
         with:
           name: wheel-api
@@ -111,3 +147,57 @@ jobs:
           jax-iopddl-crosscuts --help
           python source/tests/test_solver_protocol.py "$PWD/smoke/bin/iopddl" source/tests/data
           test -x smoke/bin/jax-iopddl-int8
+
+  github-release:
+    needs: [version, smoke]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: wheel-*
+          path: artifacts
+      - name: Assemble CUDA bundles and checksums
+        run: |
+          set -euo pipefail
+          mkdir assets
+          for major in 12 13; do
+            bundle="jax-iopddl-cuda${major}-cp312-linux-x86_64"
+            mkdir "$bundle"
+            cp artifacts/wheel-api/*.whl artifacts/wheel-jax/*.whl artifacts/wheel-cuda"$major"-*/*.whl "$bundle/"
+            cp LICENSE.md "$bundle/"
+            cp "packaging/cuda${major}.txt" "$bundle/requirements.txt"
+            (cd "$bundle" && sha256sum *.whl LICENSE.md requirements.txt > SHA256SUMS)
+            tar -c -I 'gzip -1' -f "assets/$bundle.tar.gz" "$bundle"
+          done
+          (cd assets && sha256sum *.tar.gz > SHA256SUMS)
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          args=(--verify-tag --generate-notes)
+          if [[ "$PRERELEASE" == true ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${args[@]}" assets/*
+
+  pypi:
+    needs: github-release
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/jax-iopddl/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: wheel-api
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

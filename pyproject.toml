@@ -6,8 +6,13 @@ build-backend = "setuptools.build_meta"
 name = "jax-iopddl"
 version = "0.1.0rc5"
 description = "Hardware-calibrated automatic JAX sharding with IOPDDL"
+readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["jax==0.11.1.dev20260812+a25d587e5", "numpy>=2"]
+
+[project.urls]
+Repository = "https://github.com/ti2-group/jax-iopddl"
+Releases = "https://github.com/ti2-group/jax-iopddl/releases"
 
 [tool.setuptools]
 packages = ["jax_iopddl"]

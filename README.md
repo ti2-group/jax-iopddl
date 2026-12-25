@@ -33,6 +33,18 @@ python -m pip install ./*.whl -r requirements.txt
 python -c 'import jax; print(jax.devices("gpu"))'
 ```
 
+### Install the API wheel from PyPI
+
+For versions published on PyPI, download and verify the matching CUDA bundle
+as above. From the extracted directory, pass the four patched JAX wheels to
+pip and request the matching PyPI package version. Set `version` to the
+package version for that release, such as `0.1.0rc6` for `v0.1.0-rc.6`.
+
+```bash
+python -m pip install "jax-iopddl==$version" ./jax-*.whl ./jaxlib-*.whl \
+  ./jax_cuda*-*.whl -r requirements.txt
+```
+
 ## Ara cluster
 
 Use the CUDA 12 bundle with V100 and P100 GPUs. On Ara, load
@@ -126,7 +138,7 @@ count live node buffers. Edges retain time costs and compatibility constraints.
 The optimizer disables temporary resharding memory on older compiler plugins too.
 The two in-tree CP-SAT formulations keep the objectives and constraints from [OpenXLA 1975d22](https://github.com/openxla/xla/tree/1975d22b488a0c4c68f4c65463a5f12591d79505/xla/hlo/experimental/auto_sharding).
 We check the parameter setter and solver status before reading any solution.
-The [OR-Tools 9.12 patch](integrations/modern_jax/overlays/jax/third_party/ortools_parameter_text.patch)
+The [OR-Tools 9.12 patch](https://github.com/ti2-group/jax-iopddl/blob/main/integrations/modern_jax/overlays/jax/third_party/ortools_parameter_text.patch)
 uses protobuf text format for the parameter round trip. Run
 `python tests/check_builtin_cpsat.py` on two GPUs to compare the built-in
 solver against exhaustive enumeration on a six-node graph.
@@ -147,14 +159,23 @@ the smallest JAX device limit. A compiled plan above budget raises MemoryError.
 Benchmark samples are synchronized seconds excluding argument placement,
 with a warning for absolute prediction error above 25% of the median.
 
-## CI
+## Releases
+
+Set the version in `pyproject.toml`, then tag the release commit with the
+matching `v` tag and push the tag. For example, use `v0.1.0-rc.6` for
+`0.1.0rc6`. The workflow builds and tests both CUDA bundles, publishes them
+to GitHub Releases, then publishes the tested API and solver wheel to PyPI.
+
+Before the first PyPI release, configure a [Trusted Publisher](https://pypi.org/manage/account/publishing/)
+for `jax-iopddl` with owner `ti2-group`, repository `jax-iopddl`, workflow
+`release.yml` and environment `pypi`.
 
 The native targets run independently. Each uses a persistent Bazel disk
 cache scoped by CUDA major version, wheel and toolchain. Changes to the
 pinned sources or build scripts create a new key. The previous compatible
 cache supplies candidates and Bazel checks individual action inputs.
 A five-hour checkpoint transfers unfinished builds to a fresh runner using
-a temporary artifact. The final job tests each complete wheel set on CPU.
+a temporary artifact. Both complete wheel sets are tested on CPU.
 
 ## Rematerialization and optional crosscuts
 
@@ -178,5 +199,5 @@ All modes keep the original lifetimes and constrain only matched choices.
 The optimizer discovers links on the current graph with either external
 solver. No separate export or environment configuration is needed.
 A count of zero means no qualifying repetitions were found. See the
-[model and upstream inventory](docs/UPSTREAM.md) for recognized layer names,
+[model and upstream inventory](https://github.com/ti2-group/jax-iopddl/blob/main/docs/UPSTREAM.md) for recognized layer names,
 the direct XLA file interface and the built-in CP-SAT path.
