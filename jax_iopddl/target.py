@@ -1,6 +1,6 @@
 """The CUDA compiler target and ordered mesh for offline graph export."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import math
 import os
 from pathlib import Path
@@ -14,7 +14,7 @@ class CudaTarget:
     """A portable XLA CUDA target and its local device order."""
 
     mesh: tuple[int, ...]
-    config: str
+    config: str | dict
     allocator_bytes: int
     device_kind: str
     device_ids: tuple[int, ...] = ()
@@ -27,14 +27,22 @@ class CudaTarget:
         ids = tuple(self.device_ids) or tuple(range(math.prod(shape)))
         if sorted(ids) != list(range(math.prod(shape))):
             raise ValueError("device_ids must order the local devices in the mesh")
-        if not self.config.strip() or type(self.allocator_bytes) is not int or self.allocator_bytes < 1:
+        if not self.config or type(self.allocator_bytes) is not int or self.allocator_bytes < 1:
             raise ValueError("A CUDA target needs its XLA configuration and allocator limit")
+        from ._target_config import to_text
+
+        object.__setattr__(self, "config", to_text(self.config))
         object.__setattr__(self, "mesh", shape)
         object.__setattr__(self, "device_ids", ids)
         names = tuple(self.axis_names) or tuple(f"axis{i}" for i in range(len(shape)))
         if len(names) != len(shape) or len(set(names)) != len(names):
             raise ValueError("axis_names must uniquely name the mesh dimensions")
         object.__setattr__(self, "axis_names", names)
+
+    def to_profile(self):
+        from ._target_config import to_object
+
+        return asdict(self) | {"config": to_object(self.config)}
 
     @classmethod
     def from_visible_devices(cls, mesh=None):

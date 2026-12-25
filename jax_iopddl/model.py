@@ -1,7 +1,7 @@
 """Portable, immutable calibration snapshots and local, topology-aware caches."""
 
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import fcntl
 import hashlib
 from importlib import metadata
@@ -114,6 +114,39 @@ def locked(path):
         yield
 
 
+def _price_scalar(text):
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return text
+    return value if type(value) in (int, float, bool) else text
+
+
+def _decode_price(name, value):
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a compiler setting string")
+    if name.endswith("_TABLE"):
+        return [[_price_scalar(cell) for cell in row.split(",")] for row in value.split(";")]
+    if name.endswith(("_ALPHA", "_BETA")):
+        return [_price_scalar(cell) for cell in value.split(":")]
+    return _price_scalar(value)
+
+
+def _encode_price(name, value):
+    def scalar(item):
+        if type(item) is bool:
+            return str(item).lower()
+        if not isinstance(item, (str, int, float)):
+            raise ValueError(f"Invalid value in {name}")
+        return str(item)
+
+    if name.endswith("_TABLE") and isinstance(value, list) and all(isinstance(row, list) for row in value):
+        return ";".join(",".join(map(scalar, row)) for row in value)
+    if name.endswith(("_ALPHA", "_BETA")) and isinstance(value, list):
+        return ":".join(map(scalar, value))
+    return scalar(value)
+
+
 @dataclass(frozen=True)
 class CostModel:
     """Immutable JSON snapshot. The profile property returns a private copy."""
@@ -122,6 +155,14 @@ class CostModel:
 
     @classmethod
     def from_profile(cls, profile):
+        profile = dict(profile)
+        if profile.get("target"):
+            profile["target"] = CudaTarget(**profile["target"]).to_profile()
+        if "compiler_prices" in profile and profile.get("schema_version") == 1:
+            profile["compiler_prices"] = {
+                name: _decode_price(name, value) for name, value in profile["compiler_prices"].items()
+            }
+            profile["schema_version"] = 2
         model = cls(json.dumps(profile, sort_keys=True, allow_nan=False))
         model.environment()
         return model
@@ -139,7 +180,7 @@ class CostModel:
         """Keep an archived calibrated compiler price table byte for byte."""
         return cls.from_profile({
             "schema": "jax-iopddl-compiler-prices", "schema_version": 1,
-            "mesh_shape": list(target.mesh), "target": asdict(target),
+            "mesh_shape": list(target.mesh), "target": target.to_profile(),
             "compiler_prices": dict(prices),
         })
 
@@ -151,7 +192,7 @@ class CostModel:
     def with_target(self, target):
         if self.mesh != target.mesh:
             raise CostModelMismatchError("CUDA target mesh differs from the calibration mesh")
-        return self.from_profile(self.profile | {"target": asdict(target)})
+        return self.from_profile(self.profile | {"target": target.to_profile()})
 
     @property
     def profile(self):
@@ -194,13 +235,13 @@ class CostModel:
         data = self.profile
         if "compiler_prices" in data:
             prices = data["compiler_prices"]
-            if data.get("schema_version") != 1 or any(
-                not name.startswith("XLA_AUTO_SHARDING_") or not isinstance(value, str)
+            if data.get("schema_version") != 2 or any(
+                not name.startswith("XLA_AUTO_SHARDING_")
                 or any(word in name for word in ("SOLVER", "WARM_START", "FILE", "BUDGET", "HINT"))
-                for name, value in prices.items()
+                for name in prices
             ):
                 raise ValueError("Invalid archived compiler price settings")
-            return prices
+            return {name: _encode_price(name, value) for name, value in prices.items()}
         return compiler_environment(
             data,
             mode="calibrated",
