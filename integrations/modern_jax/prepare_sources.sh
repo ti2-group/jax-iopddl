@@ -50,6 +50,9 @@ checkout_commit https://github.com/openxla/xla.git "${xla_dir}" "${XLA_COMMIT}"
 git -C "${xla_dir}" fetch --depth=1 origin "${AUTOSHARDING_RESTORE_COMMIT}"
 git -C "${xla_dir}" checkout "${AUTOSHARDING_RESTORE_COMMIT}" -- \
   xla/hlo/experimental/auto_sharding
+# Use only the native request CP-SAT model from the restored tree.
+rm -f -- "${xla_dir}/xla/hlo/experimental/auto_sharding/auto_sharding_cpsat_for_problem.cc" \
+  "${xla_dir}/xla/hlo/experimental/auto_sharding/auto_sharding_cpsat_for_problem_test.cc"
 
 # These snapshots are the audited final sources, not another historical patch
 # sequence. This also makes the deployment independent of patch application

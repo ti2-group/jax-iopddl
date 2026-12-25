@@ -43,13 +43,12 @@ class OptimizerTests(unittest.TestCase):
             crosscuts=False, crosscut_file=None, fused_int8=False, timeout=60, forks=8, seed=8,
             memory_budget=1024, _config={},
         )
+        optimizer.solver = "iopddl"
         with patch("jax_iopddl.optimizer._solver_binary", return_value="/solver"):
-            for solver in ("iopddl", "cp_sat"):
-                optimizer.solver = solver
-                options = io.Optimizer._options(optimizer, self.model, Path("/dump"))
-                env = json.loads(options["iopddl_request"])
-                self.assertEqual(env["XLA_AUTO_SHARDING_MODEL_RESHARDING_MEMORY"], "0")
-                self.assertEqual(env["XLA_AUTO_SHARDING_MEMORY_BUDGET_BYTES"], "1024")
+            options = io.Optimizer._options(optimizer, self.model, Path("/dump"))
+        env = json.loads(options["iopddl_request"])
+        self.assertEqual(env["XLA_AUTO_SHARDING_MODEL_RESHARDING_MEMORY"], "0")
+        self.assertEqual(env["XLA_AUTO_SHARDING_MEMORY_BUDGET_BYTES"], "1024")
 
     def test_crosscut_options(self):
         for invalid in ("typo", 1, None):
@@ -61,14 +60,14 @@ class OptimizerTests(unittest.TestCase):
             mesh=(2,), jax_mesh=SimpleNamespace(devices=SimpleNamespace(
                 flat=[SimpleNamespace(id=i) for i in range(2)])),
             crosscuts="relaxed", crosscut_file=None, fused_int8=True,
-            solver="cp_sat", timeout=60, forks=8, seed=8, memory_budget=1024, _config={},
+            solver="iopddl", timeout=60, forks=8, seed=8, memory_budget=1024, _config={},
         )
         with patch("jax_iopddl.optimizer._solver_binary", side_effect=lambda name: name):
             env = json.loads(io.Optimizer._options(optimizer, self.model, Path("/dump"))["iopddl_request"])
         self.assertEqual(env["XLA_IOPDDL_SOLVER_PATH"], "jax-iopddl-int8")
         self.assertEqual(env["IOPDDL_INT8_SOLVER"], "jax-iopddl-crosscut-solver")
         self.assertEqual(env["IOPDDL_CROSSCUT_MODE"], "relaxed")
-        self.assertEqual(env["IOPDDL_CROSSCUT_SOLVER"], "cp_sat")
+        self.assertEqual(env["IOPDDL_CROSSCUT_SOLVER"], "iopddl")
 
     def test_auto_cache(self):
         with (
@@ -100,8 +99,8 @@ class OptimizerTests(unittest.TestCase):
             io.Optimizer((2,), refine="maybe")
         with self.assertRaises(ValueError):
             io.calibrate((2,), iterations=0)
-        with self.assertRaises(ValueError):
-            io.Optimizer((2,), solver="cp_sat", timeout=301)
+        with self.assertRaisesRegex(ValueError, "CostModel"):
+            io.Optimizer((2,), solver="cp_sat", fused_int8=True)
         self.assertEqual(io.GiB(1.5), 1610612736)
 
     @patch.dict(os.environ, {}, clear=True)

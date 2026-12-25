@@ -130,9 +130,7 @@ class Plan:
 
 
 def _solver_binary(solver):
-    name = {"cp_sat": "iopddl-openxla-cpsat", "iopddl": "iopddl"}.get(
-        str(solver), str(solver)
-    )
+    name = str(solver)
     candidate = Path(sys.executable).parent / name
     path = (
         candidate
@@ -200,10 +198,8 @@ class Optimizer:
             )
         if any(type(n) is not int or n <= 0 for n in (timeout, forks, seed)):
             raise ValueError("timeout, forks and seed must be positive integers")
-        if solver == "cp_sat" and timeout > 300:
-            raise ValueError(
-                "The optional native CP-SAT solver supports 1 to 300 seconds"
-            )
+        if solver == "cp_sat" and fused_int8:
+            raise ValueError("For CP-SAT, load INT8 prices in the CostModel")
         if memory_budget is not None and (
             type(memory_budget) is not int or memory_budget < 1
         ):
@@ -370,6 +366,8 @@ class Optimizer:
         directory.mkdir(parents=True, exist_ok=True)
         if (directory / "solution.json").exists():
             raise FileExistsError(f"Refusing to reuse stale solver output in {directory}")
+        if self.solver == "cp_sat":
+            return self._compile_cp_sat(fn, args, kwargs, model, directory)
         mesh = self.jax_mesh
         executable = self._lower(fn, args, kwargs, mesh, self._options(model, directory)).compile()
         solution = json.loads((directory / "solution.json").read_text())
@@ -402,6 +400,22 @@ class Optimizer:
             assignment = Assignment(vector, graph_digest(graph), score, live, self.mesh, pairs)
         return Plan(executable, model, cov, solver, int(solution["max_usage"]), peak, 0,
                     crosscut_count=count, assignment=assignment)
+
+    def _compile_cp_sat(self, fn, args, kwargs, model, directory):
+        problem = self.export(fn, *args, **kwargs)
+        result = problem.solve(solver="cp_sat", seed=self.seed, timeout=self.timeout,
+                               log_dir=directory / "solve")
+        result.save(directory / "solve-result.json")
+        if result.exit_code or result.returned is None:
+            raise RuntimeError(f"Unusable CP-SAT result: {result.status}; see {directory / 'solve'}")
+        assignment = result.returned.assignment
+        plan = self._replay(fn, args, kwargs, assignment, model, directory)
+        best = result.checkpoints[self.timeout]
+        published_at = (best.published_at if best and best.assignment.objective == assignment.objective
+                        else None)
+        return replace(plan, solver=SolverResult(
+            result.status, assignment.objective, result.elapsed, published_at, result.proven_optimal,
+        ))
 
     @staticmethod
     def _compiled_peak(executable):
@@ -503,46 +517,49 @@ class Optimizer:
 
     def replay(self, fn, *args, assignment, compiled_memory_budget=None, replicated_args=(), **kwargs):
         """Compile a saved assignment on the live mesh, without searching again."""
+        with self._lock, tempfile.TemporaryDirectory(prefix="iopddl-replay-") as work:
+            plan = self._replay(fn, args, kwargs, assignment, self.cost_model,
+                                Path(work), replicated_args=replicated_args)
+            cap = self.memory_budget if compiled_memory_budget is None else compiled_memory_budget
+            if plan.compiled_memory > cap:
+                raise MemoryError(f"Compiled {plan.compiled_memory} bytes exceeds budget {cap}")
+            return plan
+
+    def _replay(self, fn, args, kwargs, assignment, model, folder, *, replicated_args=()):
         if assignment.mesh != self.mesh:
             raise CostModelMismatchError("Assignment mesh differs from the replay mesh")
-        with self._lock, tempfile.TemporaryDirectory(prefix="iopddl-replay-") as work:
-            folder = Path(work)
-            model = self.cost_model
-            mesh = self.jax_mesh
-            args = self._replicate_args(args, mesh, replicated_args)
-            path = folder / "assignment.json"
-            assignment.save(path)
-            env = self._prices(model)
-            env.update(
-                XLA_AUTO_SHARDING_SOLVER="iopddl",
-                XLA_IOPDDL_SOLVER_PATH=_solver_binary("jax-iopddl-replay"),
-                XLA_IOPDDL_DUMP_DIR=str(folder),
-                XLA_AUTO_SHARDING_MEMORY_BUDGET_BYTES=str(self.memory_budget),
-                IOPDDL_REPLAY_ASSIGNMENT=str(path),
-            )
-            if self.target:
-                env["IOPDDL_REPLAY_ALLOCATOR_BYTES"] = str(self.target.allocator_bytes)
-            if assignment.crosscuts:
-                links = folder / "pairs.txt"
-                links.write_text(str(len(assignment.crosscuts)) + "\n" +
-                                 "".join(f"{a} {b}\n" for a, b in assignment.crosscuts))
-                env["XLA_IOPDDL_REPLAY_CROSSCUT_PAIRS"] = str(links)
-            options = self._compiler_options(mesh, env, self._config, self.mesh)
-            start = time.perf_counter()
-            executable = self._lower(fn, args, kwargs, mesh, options).compile()
-            peak = self._compiled_peak(executable)
-            cap = self.memory_budget if compiled_memory_budget is None else compiled_memory_budget
-            if peak > cap:
-                raise MemoryError(f"Compiled {peak} bytes exceeds budget {cap}")
-            return Plan(executable, model, self._coverage(executable, model, folder),
-                        SolverResult("feasible", assignment.objective, None, None, False),
-                        assignment.live_peak_bytes, peak, time.perf_counter() - start,
-                        crosscut_count=len(assignment.crosscuts), assignment=assignment)
+        mesh = self.jax_mesh
+        args = self._replicate_args(args, mesh, replicated_args)
+        path = folder / "assignment.json"
+        assignment.save(path)
+        env = self._prices(model)
+        env.update(
+            XLA_AUTO_SHARDING_SOLVER="iopddl",
+            XLA_IOPDDL_SOLVER_PATH=_solver_binary("jax-iopddl-replay"),
+            XLA_IOPDDL_DUMP_DIR=str(folder),
+            XLA_AUTO_SHARDING_MEMORY_BUDGET_BYTES=str(self.memory_budget),
+            IOPDDL_REPLAY_ASSIGNMENT=str(path),
+        )
+        if self.target:
+            env["IOPDDL_REPLAY_ALLOCATOR_BYTES"] = str(self.target.allocator_bytes)
+        if assignment.crosscuts:
+            links = folder / "pairs.txt"
+            links.write_text(str(len(assignment.crosscuts)) + "\n" +
+                             "".join(f"{a} {b}\n" for a, b in assignment.crosscuts))
+            env["XLA_IOPDDL_REPLAY_CROSSCUT_PAIRS"] = str(links)
+        options = self._compiler_options(mesh, env, self._config, self.mesh)
+        start = time.perf_counter()
+        executable = self._lower(fn, args, kwargs, mesh, options).compile()
+        peak = self._compiled_peak(executable)
+        return Plan(executable, model, self._coverage(executable, model, folder),
+                    SolverResult("feasible", assignment.objective, None, None, False),
+                    assignment.live_peak_bytes, peak, time.perf_counter() - start,
+                    crosscut_count=len(assignment.crosscuts), assignment=assignment)
 
     def compile(self, fn, *args, **kwargs):
         with self._lock, tempfile.TemporaryDirectory(prefix="iopddl-plan-") as tmp:
             directory = Path(self.dump_dir or tmp).resolve()
-            if (directory / "solution.json").exists():
+            if (directory / "solution.json").exists() or (directory / "solve").exists():
                 directory = Path(tempfile.mkdtemp(prefix="compile-", dir=directory))
             self._init_live()
             model = self.cost_model

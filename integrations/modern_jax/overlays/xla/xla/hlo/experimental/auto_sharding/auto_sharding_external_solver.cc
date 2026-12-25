@@ -625,7 +625,7 @@ std::string InputLayout(std::string name) {
 
 // Match ConvertToProblem's integer coefficients, including its constant edge
 // shifts. Preserve the request's original follower, alias and interval encoding.
-AutoShardingSolverRequest ContestRequest(
+AutoShardingSolverRequest IntegerPricedRequest(
     const AutoShardingSolverRequest& request, const iopddl::Problem& problem) {
   AutoShardingSolverRequest result = request;
   for (NodeIdx i = 0; i < request.num_nodes(); ++i) {
@@ -728,11 +728,11 @@ absl::StatusOr<AutoShardingSolverOutput> SolveWithOrtoolsArtifacts(
     LOG(INFO) << "Using validated OR-Tools warm start from " << *warm_start;
   }
   const absl::Time start = absl::Now();
-  const auto contest = ContestRequest(request, problem);
+  const auto priced_request = IntegerPricedRequest(request, problem);
   if (const auto path = GetEnv("XLA_IOPDDL_REQUEST_OUT")) {
     auto* env = tsl::Env::Default();
     const absl::Status request_status =
-        tsl::WriteStringToFile(env, *path, contest.SerializeAsString());
+        tsl::WriteStringToFile(env, *path, priced_request.SerializeAsString());
     if (!request_status.ok()) return request_status;
     const absl::Status graph_status = tsl::WriteStringToFile(
         env, *path + ".json", SerializeProblem(problem, &request));
@@ -740,12 +740,12 @@ absl::StatusOr<AutoShardingSolverOutput> SolveWithOrtoolsArtifacts(
     return absl::CancelledError("IOPDDL native request exported");
   }
 
-  auto solution = FormulateAndSolveMIPFromSolverRequest(contest, seeded_params);
+  auto solution = FormulateAndSolveMIPFromSolverRequest(priced_request, seeded_params);
   const absl::Duration elapsed = absl::Now() - start;
   if (!solution.ok()) return solution.status();
   const absl::Status validation = ValidateSolution(problem, solution->s_val);
   if (!validation.ok()) return validation;
-  const int64_t max_usage = RequestPeakUsage(contest, solution->s_val);
+  const int64_t max_usage = RequestPeakUsage(priced_request, solution->s_val);
   if (request.memory_budget() > 0 && max_usage > request.memory_budget()) {
     return absl::InternalError(absl::StrCat(
         "OR-Tools returned an over-budget plan: ", max_usage, " > ",

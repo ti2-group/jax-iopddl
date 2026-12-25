@@ -141,8 +141,8 @@ class ShardingProblem:
     def solve(self, *, solver="iopddl", seed=1, timeout=300, workers=8, checkpoints=None,
               log_dir=None):
         """Run one cold CPU search and recover feasible snapshots by search-clock cutoff."""
-        if solver not in ("iopddl", "xla_request"):
-            raise ValueError("solver must be iopddl or xla_request")
+        if solver not in ("iopddl", "cp_sat"):
+            raise ValueError("solver must be iopddl or cp_sat")
         if any(type(n) is not int or n < 1 for n in (seed, timeout, workers)):
             raise ValueError("seed, timeout and workers must be positive integers")
         cutoffs = tuple(checkpoints) if checkpoints is not None else (timeout,)
@@ -157,8 +157,8 @@ class ShardingProblem:
                 root.mkdir(parents=True, exist_ok=False)
             document = json.loads(self.graph)
             problem = document["problem"]
-            if solver == "xla_request":
-                return self._request(root, problem, seed, timeout, workers, cutoffs)
+            if solver == "cp_sat":
+                return self._cp_sat(root, problem, seed, timeout, workers, cutoffs)
             mode = document.get("cost_model", {}).get("mode", "legacy")
             return self._iopddl(root, problem, seed, timeout, workers, cutoffs, mode)
 
@@ -197,7 +197,7 @@ class ShardingProblem:
                               dict.fromkeys(cutoffs, best), best, solution.get("proven_optimal", False),
                               exit_code=result.returncode)
 
-    def _request(self, root, problem, seed, timeout, workers, cutoffs):
+    def _cp_sat(self, root, problem, seed, timeout, workers, cutoffs):
         import jaxlib
 
         runner = Path(jaxlib.__file__).with_name("iopddl_request_runner")

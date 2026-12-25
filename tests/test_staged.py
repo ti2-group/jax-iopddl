@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import jax_iopddl as io
 
@@ -63,7 +64,40 @@ class StagedTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 io.ShardingProblem.load(path)
 
-    def test_native_request_checkpoint(self):
+    def test_optimizer_compile_uses_packaged_cp_sat(self):
+        target = io.CudaTarget((2,), "gpu_device_info {}", 100, "Fixture GPU")
+        optimizer = io.Optimizer(target=target, cost_model=None, solver="cp_sat",
+                                 seed=10, timeout=3600, refine="never")
+        assignment = io.Assignment((1, 0), "fixture", 6, 8, (2,))
+        best = io.Checkpoint(1.0, assignment)
+        returned = io.Checkpoint(3600.1, assignment)
+        result = io.ShardingResult("MPSOLVER_FEASIBLE", 3600.1, 1.0, {3600: best}, returned)
+        problem = Mock()
+        problem.solve.return_value = result
+        coverage = io.Coverage(0, 0, 0, (), (), (), 0, ())
+        replay = io.Plan(None, None, coverage, io.SolverResult("feasible", 6, None, None, False),
+                         8, 8, 0, assignment=assignment)
+
+        def step(x):
+            return x
+
+        with (patch.object(optimizer, "_init_live"),
+              patch.object(optimizer, "export", return_value=problem) as export,
+              patch.object(optimizer, "_replay", return_value=replay) as run_replay):
+            plan = optimizer.compile(step, "input")
+
+        export.assert_called_once_with(step, "input")
+        problem.solve.assert_called_once()
+        settings = problem.solve.call_args.kwargs
+        self.assertEqual(settings["solver"], "cp_sat")
+        self.assertEqual(settings["seed"], 10)
+        self.assertEqual(settings["timeout"], 3600)
+        self.assertIs(run_replay.call_args.args[3], assignment)
+        self.assertEqual(plan.solver.elapsed, 3600.1)
+        self.assertEqual(plan.solver.time_to_best, 1.0)
+        self.assertIs(plan.assignment, assignment)
+
+    def test_cp_sat_checkpoint(self):
         try:
             import jaxlib
         except ImportError:
@@ -74,7 +108,7 @@ class StagedTests(unittest.TestCase):
         problem = io.ShardingProblem(json.dumps(GRAPH).encode(), fixture_request(), (2,))
         with tempfile.TemporaryDirectory() as work:
             path = Path(work)
-            result = problem.solve(solver="xla_request", seed=10, workers=8, timeout=5,
+            result = problem.solve(solver="cp_sat", seed=10, workers=8, timeout=5,
                                    checkpoints=(1, 5), log_dir=path / "journal")
             self.assertTrue(result.proven_optimal)
             self.assertLess(result.first_feasible, 5)
