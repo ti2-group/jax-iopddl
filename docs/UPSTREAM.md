@@ -74,3 +74,17 @@ python tests/check_optimizer_crosscuts.py
 ```
 
 The native test is RecomputeAndCompressHloRematerializationTest.RematTupleDoesNotReleaseDeadOutputTwice in //xla/hlo/transforms/simplifiers:hlo_rematerialization_test. When running it from JAX as an external target, use the GoogleTest status-macro patch listed in XLA's MODULE.bazel. Bazel ignores dependency module overrides. In the local verification, a private copy of JAX's resolved GoogleTest 1.17.0 with that patch was supplied through --override_repository=googletest+=PATH. The test-only override is unnecessary for wheel compilation.
+
+
+## Saved CUDA targets
+
+The calibration file stores the target as JSON. The Python bridge converts it
+to XLA's protobuf text at compile time. When updating the pinned XLA target
+schema, regenerate the installed descriptor from the prepared source tree and
+the protobuf include directory:
+
+```bash
+protoc -I "$XLA_SOURCE" -I "$PROTOBUF_INCLUDE" --include_imports \
+  --descriptor_set_out=jax_iopddl/cuda_target.desc \
+  xla/stream_executor/device_description.proto
+```

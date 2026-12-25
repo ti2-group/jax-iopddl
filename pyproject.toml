@@ -8,7 +8,7 @@ version = "0.1.0rc6"
 description = "Hardware-calibrated automatic JAX sharding with IOPDDL"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["jax==0.11.1.dev20260812+a25d587e5", "numpy>=2"]
+dependencies = ["jax==0.11.1.dev20260812+a25d587e5", "numpy>=2", "protobuf>=5.29.6"]
 
 [project.urls]
 Repository = "https://github.com/ti2-group/jax-iopddl"
@@ -16,6 +16,9 @@ Releases = "https://github.com/ti2-group/jax-iopddl/releases"
 
 [tool.setuptools]
 packages = ["jax_iopddl"]
+
+[tool.setuptools.package-data]
+jax_iopddl = ["cuda_target.desc"]
 
 [project.scripts]
 jax-iopddl-int8 = "jax_iopddl.solve_int8_dequantization:main"

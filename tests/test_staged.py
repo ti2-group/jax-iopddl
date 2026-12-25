@@ -39,13 +39,21 @@ def fixture_request():
 
 class StagedTests(unittest.TestCase):
     def test_calibration_without_cuda(self):
-        target = io.CudaTarget((2,), "gpu_device_info {}", 100, "Fixture GPU")
+        target = io.CudaTarget((2,), "gpu_device_info { device_memory_size: 50899386368 }",
+                               100, "Fixture GPU")
         prices = {"XLA_AUTO_SHARDING_COST_MODEL": "calibrated",
-                  "XLA_AUTO_SHARDING_MESH_ALPHA": "2"}
+                  "XLA_AUTO_SHARDING_MESH_ALPHA": "2",
+                  "XLA_AUTO_SHARDING_DOT_THROUGHPUT_TABLE": "32,32,32,1,2,12.5"}
         model = io.CostModel.from_compiler_prices(target, prices)
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "calibration.json"
             model.save(path)
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["target"]["config"]["gpu_device_info"]["device_memory_size"],
+                             50899386368)
+            self.assertEqual(saved["compiler_prices"]["XLA_AUTO_SHARDING_MESH_ALPHA"], [2])
+            self.assertEqual(saved["compiler_prices"]["XLA_AUTO_SHARDING_DOT_THROUGHPUT_TABLE"],
+                             [[32, 32, 32, 1, 2, 12.5]])
             optimizer = io.Optimizer(cost_model=io.CostModel.load(path))
             self.assertEqual(optimizer.mesh, (2,))
             self.assertEqual(optimizer.target, target)
