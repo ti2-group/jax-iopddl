@@ -155,17 +155,19 @@ class ShardingProblem:
             root = Path(log_dir).resolve() if log_dir is not None else Path(scratch)
             if log_dir is not None:
                 root.mkdir(parents=True, exist_ok=False)
-            problem = json.loads(self.graph)["problem"]
+            document = json.loads(self.graph)
+            problem = document["problem"]
             if solver == "xla_request":
                 return self._request(root, problem, seed, timeout, workers, cutoffs)
-            return self._iopddl(root, problem, seed, timeout, workers, cutoffs)
+            mode = document.get("cost_model", {}).get("mode", "legacy")
+            return self._iopddl(root, problem, seed, timeout, workers, cutoffs, mode)
 
     def _checkpoint(self, t, choices, problem):
         score, peak = validate_assignment(problem, choices)
         return Checkpoint(t, Assignment(tuple(choices), graph_digest(self.graph), score, peak,
                                         self.mesh, self.crosscuts))
 
-    def _iopddl(self, root, problem, seed, timeout, workers, cutoffs):
+    def _iopddl(self, root, problem, seed, timeout, workers, cutoffs, mode):
         from .optimizer import _solver_binary
 
         (root / "input.json").write_bytes(self.graph)
@@ -173,7 +175,8 @@ class ShardingProblem:
         command = [_solver_binary("iopddl"), "input.json", str(timeout), "-s", str(seed),
                    "-j", str(workers), "-q", "--solution-out", "solution.json"]
         with (root / "solve.log").open("wb") as stream:
-            result = subprocess.run(command, cwd=root, stdout=stream, stderr=subprocess.STDOUT)
+            result = subprocess.run(command, cwd=root, stdout=stream, stderr=subprocess.STDOUT,
+                                    env=dict(os.environ, XLA_AUTO_SHARDING_COST_MODEL=mode))
         elapsed = time.monotonic() - start
         path = root / "solution.json"
         if not path.exists():
