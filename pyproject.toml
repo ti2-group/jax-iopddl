@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jax-iopddl"
-version = "0.1.0rc7"
+version = "0.1.0rc8"
 description = "Hardware-calibrated automatic JAX sharding with IOPDDL"
 readme = "README.md"
 requires-python = ">=3.12"

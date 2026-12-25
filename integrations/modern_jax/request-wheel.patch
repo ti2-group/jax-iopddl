@@ -1,16 +1,16 @@
 --- a/jaxlib/tools/BUILD.bazel
 +++ b/jaxlib/tools/BUILD.bazel
-@@ -163,7 +163,10 @@
-         "//jaxlib",
-         "//jaxlib:jaxlib_binaries",
-         "//jaxlib:_jax",
+@@ -176,7 +176,10 @@
+         "//jaxlib:setup.py",
+         "//jaxlib:xla_client.py",
+         "//jaxlib/mlir/_mlir_libs:all_pyi",
 -    ],
 +    ] + select({
 +        ":linux_x86_64": ["@xla//xla/hlo/experimental/auto_sharding:iopddl_request_runner"],
 +        "//conditions:default": [],
 +    }),
-     hdr_srcs = [
-         "@xla//xla/ffi/api:ffi",
+     symlink_data_srcs = [
+         "//jaxlib",
      ],
 --- a/jaxlib/tools/build_wheel.py
 +++ b/jaxlib/tools/build_wheel.py

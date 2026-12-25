@@ -37,5 +37,19 @@ if [[ "$status" == 124 && "$RESUME" == false ]]; then
 fi
 if (( status != 0 )); then exit "$status"; fi
 python -m zipfile -t bazel-bin/jaxlib/tools/dist/"$WHEEL"-*.whl
+if [[ "$WHEEL" == jaxlib ]]; then
+  python - bazel-bin/jaxlib/tools/dist/jaxlib-*.whl <<'PYTHON'
+import stat
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as wheel:
+    runner = wheel.getinfo("jaxlib/iopddl_request_runner")
+    permissions = runner.external_attr >> 16
+    if runner.create_system != 3 or not permissions & stat.S_IXUSR:
+        raise SystemExit("jaxlib/iopddl_request_runner is not executable in the wheel")
+    print(f"Verified executable runner in {sys.argv[1]} ({permissions & 0o777:o})")
+PYTHON
+fi
 mkdir -p "$RUNNER_TEMP/wheel"
 cp bazel-bin/jaxlib/tools/dist/"$WHEEL"-*.whl "$RUNNER_TEMP/wheel/"
