@@ -731,9 +731,12 @@ absl::StatusOr<AutoShardingSolverOutput> SolveWithOrtoolsArtifacts(
   const auto contest = ContestRequest(request, problem);
   if (const auto path = GetEnv("XLA_IOPDDL_REQUEST_OUT")) {
     auto* env = tsl::Env::Default();
-    TF_RETURN_IF_ERROR(tsl::WriteStringToFile(env, *path, contest.SerializeAsString()));
-    TF_RETURN_IF_ERROR(tsl::WriteStringToFile(
-        env, *path + ".json", SerializeProblem(problem, &request)));
+    const absl::Status request_status =
+        tsl::WriteStringToFile(env, *path, contest.SerializeAsString());
+    if (!request_status.ok()) return request_status;
+    const absl::Status graph_status = tsl::WriteStringToFile(
+        env, *path + ".json", SerializeProblem(problem, &request));
+    if (!graph_status.ok()) return graph_status;
     return absl::CancelledError("IOPDDL native request exported");
   }
 
