@@ -129,20 +129,22 @@ an explicit snapshot and gives automatic mode a separate cache entry.
 
 Refinement does not fit end-to-end runtimes. Collective gaps are reported only.
 Use `fused_int8=True` for the supported row-scaled INT8 dequantization pattern.
-The optional `solver="cp_sat"` needs a separately installed
-`iopddl-openxla-cpsat` and accepts 1–300 seconds.
+Use `solver="cp_sat"` for XLA's native CP-SAT backend. It uses the runner
+included in the matching `jaxlib` wheel, with eight workers and the
+optimizer's seed and wall-clock timeout. For calibrated INT8 prices
+with CP-SAT, load those prices in the `CostModel`.
 
 The current source uses the [reference IOPDDL node solver](https://github.com/ti2-group/iopddl_experiments/tree/c069b7180dd5f48bfeffa002fad865eec86bb115/solver)
 with validated compiler incumbents and atomic JSON output. Memory constraints
 count live node buffers. Edges retain time costs and compatibility constraints.
 The optimizer disables temporary resharding memory on older compiler plugins too.
-The two in-tree CP-SAT formulations keep the objectives and constraints from [OpenXLA 1975d22](https://github.com/openxla/xla/tree/1975d22b488a0c4c68f4c65463a5f12591d79505/xla/hlo/experimental/auto_sharding).
+The native CP-SAT model follows XLA’s request builder from [OpenXLA 1975d22](https://github.com/openxla/xla/tree/1975d22b488a0c4c68f4c65463a5f12591d79505/xla/hlo/experimental/auto_sharding).
 We check the parameter setter and solver status before reading any solution.
 The [OR-Tools 9.12 patch](https://github.com/ti2-group/jax-iopddl/blob/main/integrations/modern_jax/overlays/jax/third_party/ortools_parameter_text.patch)
 uses protobuf text format for the parameter round trip. Run
 `python tests/check_builtin_cpsat.py` on two GPUs to compare the built-in
 solver against exhaustive enumeration on a six-node graph.
-For direct XLA comparisons with the external eight-worker binary, set
+For direct XLA calls with eight workers and a wall-clock budget, set
 `XLA_AUTO_SHARDING_CPSAT_WORKERS=8` and `XLA_AUTO_SHARDING_CPSAT_WALL_TIME=1`
 alongside `XLA_AUTO_SHARDING_TIMEOUT_SECONDS` before importing JAX. Without
 overrides the built-in backend retains 32 workers and deterministic time.
@@ -201,3 +203,48 @@ solver. No separate export or environment configuration is needed.
 A count of zero means no qualifying repetitions were found. See the
 [model and upstream inventory](https://github.com/ti2-group/jax-iopddl/blob/main/docs/UPSTREAM.md) for recognized layer names,
 the direct XLA file interface and the built-in CP-SAT path.
+
+### Separate graph export, CPU solving, and GPU replay
+
+Use the usual `Optimizer.compile` for one-call sharding on a GPU. Its returned
+`Plan.assignment` contains the complete graph-bound strategy vector. For an
+offline pipeline, save the calibration once on CUDA. New calibrations include
+the XLA CUDA target, allocator limit, mesh and device order.
+
+```python
+import jax_iopddl as io
+
+# Calibration on the intended GPU placement:
+io.calibrate((2, 4)).save("v100-2x4.json")
+
+# Export can run on a CPU host with the CUDA compiler wheel installed:
+optimizer = io.Optimizer(cost_model=io.CostModel.load("v100-2x4.json"))
+problem = optimizer.export(step, *abstract_inputs)
+problem.save("gemma-8gpu")
+
+# The matching jaxlib wheel contains the host-only request runner:
+result = io.ShardingProblem.load("gemma-8gpu").solve(
+    solver="cp_sat", seed=1, workers=8, timeout=3600,
+    checkpoints=(300, 1800, 3600),
+)
+result.save("seed-1.json")
+
+# Replay on the same placement:
+checkpoint = result.checkpoints[3600]
+if checkpoint is not None:
+    plan = optimizer.replay(step, *abstract_inputs, assignment=checkpoint.assignment)
+```
+
+For offline export with XLA's default prices, use
+`Optimizer(target=cuda_target, cost_model=None)`. Capture a live target with
+`CudaTarget.from_visible_devices(mesh)`. With visible CUDA devices and no
+explicit mesh, `Optimizer()` uses a one-dimensional mesh over the local devices.
+For an older saved calibration, use `model.with_target(cuda_target)` to add
+the target while retaining its measurements.
+
+The native request runner uses the built-in XLA request formulation.
+Checkpoints select the lowest exact graph objective of the feasible
+incumbents published by each cutoff. The distinct solver return is
+`result.returned`. Replay verifies the compiler's reconstructed graph before
+using an assignment. Both `Optimizer(solver="cp_sat").compile(...)` and
+`ShardingProblem.solve(solver="cp_sat")` use the same native solver path.

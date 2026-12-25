@@ -134,7 +134,6 @@ cc_library(
 cc_library(
     name = "auto_sharding_solver",
     srcs = [
-        "auto_sharding_cpsat_for_problem.cc",
         "auto_sharding_cpsat_for_request.cc",
         "auto_sharding_evaluator_for_problem.cc",
         "auto_sharding_evaluator_for_request.cc",
@@ -474,7 +473,6 @@ xla_cc_test(
 xla_cc_test(
     name = "auto_sharding_solver_test",
     srcs = [
-        "auto_sharding_cpsat_for_problem_test.cc",
         "auto_sharding_cpsat_for_request_test.cc",
         "auto_sharding_memory_test.cc",
         "auto_sharding_solver_test.cc",
@@ -680,5 +678,19 @@ py_test(
     deps = [
         ":auto_sharding_python_extension",
         "@absl_py//absl/testing:absltest",
+    ],
+)
+
+xla_cc_binary(
+    name = "iopddl_request_runner",
+    srcs = ["iopddl_request_runner.cc"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":auto_sharding_iopddl",
+        ":auto_sharding_proto_cc",
+        ":auto_sharding_solver",
+        ":auto_sharding_strategy",
+        "@com_google_ortools//ortools/linear_solver:linear_solver",
+        "@com_google_ortools//ortools/linear_solver/proto_solver:sat_proto_solver",
     ],
 )

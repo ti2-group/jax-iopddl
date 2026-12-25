@@ -2465,6 +2465,10 @@ CreateAutoShardingSolverRequestAndCallSolver(
   }
   if (const char* path = std::getenv("XLA_AUTO_SHARDING_CROSSCUT_FILE")) {
     TF_RETURN_IF_ERROR(ApplyCrosscuts(path, request));
+  } else if (const char* path = std::getenv("XLA_IOPDDL_REPLAY_CROSSCUT_PAIRS")) {
+    // The replay hook checks the digest of the complete tied graph before
+    // accepting the assignment. Apply its saved pairs in original order.
+    TF_RETURN_IF_ERROR(ApplyCrosscuts(path, request, /*check_original=*/false));
   }
   const auto converted_problem = ConvertToProblem(request);
   const char* backend_env = std::getenv("XLA_AUTO_SHARDING_SOLVER");

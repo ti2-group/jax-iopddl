@@ -1,0 +1,39 @@
+--- a/jaxlib/tools/BUILD.bazel
++++ b/jaxlib/tools/BUILD.bazel
+@@ -163,7 +163,10 @@
+         "//jaxlib",
+         "//jaxlib:jaxlib_binaries",
+         "//jaxlib:_jax",
+-    ],
++    ] + select({
++        ":linux_x86_64": ["@xla//xla/hlo/experimental/auto_sharding:iopddl_request_runner"],
++        "//conditions:default": [],
++    }),
+     hdr_srcs = [
+         "@xla//xla/ffi/api:ffi",
+     ],
+--- a/jaxlib/tools/build_wheel.py
++++ b/jaxlib/tools/build_wheel.py
+@@ -223,6 +223,12 @@
+           f"{source_file_prefix}jaxlib/_xla.{pyext}",
+       ],
+   )
++  if platform.system() == "Linux" and cpu in ("x86_64", "amd64"):
++    copy_files(
++        f"{source_file_prefix}xla/hlo/experimental/auto_sharding/iopddl_request_runner",
++        dst_dir=jaxlib_dir,
++    )
++
+   # This file is required by PEP-561. It marks jaxlib as package containing
+   # type stubs.
+   with open(jaxlib_dir / "py.typed", "w"):
+--- a/jaxlib/setup.py
++++ b/jaxlib/setup.py
+@@ -81,6 +81,7 @@
+             '*.dll',
+             '*.pyd*',
+             'py.typed',
++            'iopddl_request_runner',
+             'cpu/*',
+             'cuda/*',
+             'cuda/nvvm/libdevice/libdevice*',

@@ -26,7 +26,8 @@ namespace xla {
 namespace spmd {
 
 // Apply optional equality stars to the original, fully priced request.
-absl::Status ApplyCrosscuts(const char* path, AutoShardingSolverRequest& request);
+absl::Status ApplyCrosscuts(const char* path, AutoShardingSolverRequest& request,
+                           bool check_original = true);
 
 // Solves an IOPDDL problem by invoking the schema-versioned external solver
 // configured in XLA_IOPDDL_SOLVER_PATH.
