@@ -1,7 +1,7 @@
 name: IOPDDL CUDA wheel build probe
 on:
   push:
-    branches: [ci/iopddl-cuda-probe]
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
