@@ -682,3 +682,17 @@ py_test(
         "@absl_py//absl/testing:absltest",
     ],
 )
+
+xla_cc_binary(
+    name = "iopddl_request_runner",
+    srcs = ["iopddl_request_runner.cc"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":auto_sharding_iopddl",
+        ":auto_sharding_proto_cc",
+        ":auto_sharding_solver",
+        ":auto_sharding_strategy",
+        "@com_google_ortools//ortools/linear_solver:linear_solver",
+        "@com_google_ortools//ortools/linear_solver/proto_solver:sat_proto_solver",
+    ],
+)

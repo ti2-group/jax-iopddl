@@ -649,11 +649,13 @@ AutoShardingSolverRequest ContestRequest(
 
 }  // namespace
 
-absl::Status ApplyCrosscuts(const char* path, AutoShardingSolverRequest& request) {
+absl::Status ApplyCrosscuts(const char* path, AutoShardingSolverRequest& request,
+                           bool check_original) {
   std::ifstream input(path);
   std::string original;
-  if (!std::getline(input, original) ||
-      original + "\n" != SerializeProblem(ConvertToProblem(request), &request)) {
+  if (check_original &&
+      (!std::getline(input, original) ||
+       original + "\n" != SerializeProblem(ConvertToProblem(request), &request))) {
     return absl::InvalidArgumentError("Crosscuts require the matching untied export");
   }
   int count;
@@ -727,6 +729,14 @@ absl::StatusOr<AutoShardingSolverOutput> SolveWithOrtoolsArtifacts(
   }
   const absl::Time start = absl::Now();
   const auto contest = ContestRequest(request, problem);
+  if (const auto path = GetEnv("XLA_IOPDDL_REQUEST_OUT")) {
+    auto* env = tsl::Env::Default();
+    TF_RETURN_IF_ERROR(tsl::WriteStringToFile(env, *path, contest.SerializeAsString()));
+    TF_RETURN_IF_ERROR(tsl::WriteStringToFile(
+        env, *path + ".json", SerializeProblem(problem, &request)));
+    return absl::CancelledError("IOPDDL native request exported");
+  }
+
   auto solution = FormulateAndSolveMIPFromSolverRequest(contest, seeded_params);
   const absl::Duration elapsed = absl::Now() - start;
   if (!solution.ok()) return solution.status();

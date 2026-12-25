@@ -1,7 +1,7 @@
 """Portable, immutable calibration snapshots and local, topology-aware caches."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import fcntl
 import hashlib
 from importlib import metadata
@@ -16,6 +16,7 @@ import tempfile
 
 from .cost_model import compiler_environment, load_calibration
 from .benchmark_mesh_costs import KINDS
+from .target import CudaTarget
 
 
 class CostModelMismatchError(ValueError):
@@ -127,7 +128,30 @@ class CostModel:
 
     @classmethod
     def load(cls, path):
-        return cls.from_profile(load_calibration(Path(path)))
+        path = Path(path)
+        data = json.loads(path.read_text())
+        if data.get("schema") != "jax-iopddl-compiler-prices":
+            data = load_calibration(path)
+        return cls.from_profile(data)
+
+    @classmethod
+    def from_compiler_prices(cls, target, prices):
+        """Keep an archived calibrated compiler price table byte for byte."""
+        return cls.from_profile({
+            "schema": "jax-iopddl-compiler-prices", "schema_version": 1,
+            "mesh_shape": list(target.mesh), "target": asdict(target),
+            "compiler_prices": dict(prices),
+        })
+
+    @property
+    def target(self):
+        target = self.profile.get("target")
+        return CudaTarget(**target) if target else None
+
+    def with_target(self, target):
+        if self.mesh != target.mesh:
+            raise CostModelMismatchError("CUDA target mesh differs from the calibration mesh")
+        return self.from_profile(self.profile | {"target": asdict(target)})
 
     @property
     def profile(self):
@@ -143,6 +167,10 @@ class CostModel:
                 f"Calibrated mesh {self.mesh}, requested {tuple(config['mesh'])}"
             )
         saved = self.profile.get("hardware")
+        if not saved and self.target is not None:
+            if any(row[0] != self.target.device_kind for row in config["gpus"]):
+                raise CostModelMismatchError("CUDA device kind differs from the stored target")
+            return
         if not saved:
             raise CostModelMismatchError(
                 "Missing hardware fingerprint. Recalibrate with io.calibrate()."
@@ -164,6 +192,15 @@ class CostModel:
 
     def environment(self):
         data = self.profile
+        if "compiler_prices" in data:
+            prices = data["compiler_prices"]
+            if data.get("schema_version") != 1 or any(
+                not name.startswith("XLA_AUTO_SHARDING_") or not isinstance(value, str)
+                or any(word in name for word in ("SOLVER", "WARM_START", "FILE", "BUDGET", "HINT"))
+                for name, value in prices.items()
+            ):
+                raise ValueError("Invalid archived compiler price settings")
+            return prices
         return compiler_environment(
             data,
             mode="calibrated",
@@ -176,6 +213,8 @@ class CostModel:
 
     def summary(self):
         p = self.profile
+        if "compiler_prices" in p:
+            return f"{self.target.device_kind} mesh={self.mesh}, archived compiler prices"
         k = p["kernel"]
         return (
             f"{p.get('hardware', {}).get('gpus', [['unknown']])[0][0]} mesh={self.mesh}, "
@@ -241,7 +280,7 @@ def _probe(config, warmup, iterations, timing_batch, collectives):
     data["kernel"].update(json.loads(launch))
     if float(config["gpus"][0][1]) < 8:
         data["kernel"]["bf16_backend_bytes_per_element"] = 4
-    return CostModel.from_profile(data)
+    return CostModel.from_profile(data).with_target(CudaTarget.from_visible_devices(shape))
 
 
 def calibrate(

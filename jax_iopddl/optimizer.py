@@ -1,6 +1,6 @@
 """Public optimizer, compiled plans and synchronized benchmark results."""
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 import functools
 import json
 import math
@@ -26,6 +26,8 @@ from .model import (
     shape_of,
 )
 from .refinement import Coverage, analyze, measure, merge
+from .staged import Assignment, ShardingProblem, graph_digest, validate_assignment
+from .target import CudaTarget
 
 
 def GiB(value):
@@ -61,7 +63,7 @@ class BenchmarkResult:
 @dataclass(frozen=True)
 class Plan:
     executable: object
-    cost_model: CostModel
+    cost_model: CostModel | None
     coverage: Coverage
     solver: SolverResult
     predicted_memory: int
@@ -70,6 +72,7 @@ class Plan:
     refinement_time: float = 0
     initial_solver: SolverResult | None = None
     crosscut_count: int = 0
+    assignment: Assignment | None = None
 
     @property
     def predicted_time(self):
@@ -146,9 +149,10 @@ def _solver_binary(solver):
 class Optimizer:
     def __init__(
         self,
-        mesh,
+        mesh=None,
         cost_model="auto",
         *,
+        target=None,
         refine="warn",
         solver="iopddl",
         timeout=60,
@@ -161,7 +165,24 @@ class Optimizer:
         crosscuts=False,
         crosscut_file=None,
     ):
+        if target is not None and not isinstance(target, CudaTarget):
+            raise TypeError("target must be a CudaTarget")
+        saved_target = cost_model.target if isinstance(cost_model, CostModel) else None
+        if target is not None and saved_target is not None and target != saved_target:
+            raise CostModelMismatchError("Explicit CUDA target differs from the calibration")
+        self.target = target or saved_target
+        if mesh is None:
+            if self.target is not None:
+                mesh = self.target.mesh
+            elif isinstance(cost_model, CostModel):
+                mesh = cost_model.mesh
+            else:
+                import jax
+
+                mesh = (len(jax.local_devices(backend="gpu")),)
         self.mesh = shape_of(mesh)
+        if self.target is not None and self.target.mesh != self.mesh:
+            raise CostModelMismatchError("CUDA target mesh differs from the requested mesh")
         if crosscuts is True:
             crosscuts = "exact"
         if crosscuts is not False and crosscuts not in ("exact", "relaxed", "combined"):
@@ -171,8 +192,8 @@ class Optimizer:
         self.crosscuts = crosscuts
         if refine not in ("never", "warn", "auto", "always"):
             raise ValueError("refine must be never, warn, auto or always")
-        if not (cost_model == "auto" or isinstance(cost_model, CostModel)):
-            raise TypeError("cost_model must be 'auto' or a CostModel")
+        if cost_model is not None and cost_model != "auto" and not isinstance(cost_model, CostModel):
+            raise TypeError("cost_model must be None, 'auto', or a CostModel")
         if isinstance(cost_model, CostModel) and cost_model.mesh != self.mesh:
             raise CostModelMismatchError(
                 f"Calibrated mesh {cost_model.mesh}, requested {self.mesh}"
@@ -187,35 +208,56 @@ class Optimizer:
             type(memory_budget) is not int or memory_budget < 1
         ):
             raise ValueError("memory_budget must be a positive number of bytes")
-        self._config = hardware(self.mesh)
-        if isinstance(cost_model, CostModel):
-            cost_model.validate(self._config)
-        self._auto = cost_model == "auto"
-        self._model = None if self._auto else cost_model
+        self._auto = cost_model == "auto" and target is None
+        self._model = cost_model if isinstance(cost_model, CostModel) else None
         self.refine, self.solver, self.timeout = refine, solver, timeout
         self.forks, self.seed, self.fused_int8 = forks, seed, fused_int8
         self.cache_dir, self.dump_dir = cache_dir, dump_dir
         self.crosscut_file = None if crosscut_file is None else Path(crosscut_file).resolve(strict=True)
-        self._cache = _path(self._config, cache_dir)
-        import jax
+        self._config = self._cache = self._live_mesh = None
+        self.memory_budget = memory_budget
+        if self.memory_budget is None and self.target is not None:
+            self.memory_budget = int(0.95 * self.target.allocator_bytes)
+        self._lock = threading.RLock()
+        if self.target is None:
+            self._init_live()
+
+    def _mesh(self, devices):
         from jax.sharding import Mesh, AxisType
         import numpy as np
 
-        devices = jax.local_devices(backend="gpu")[: math.prod(self.mesh)]
-        self.jax_mesh = Mesh(
-            np.array(devices).reshape(self.mesh),
-            tuple(f"axis{i}" for i in range(len(self.mesh))),
-            (AxisType.Auto,) * len(self.mesh),
-        )
-        self.memory_budget = memory_budget or int(
+        names = self.target.axis_names if self.target else tuple(f"axis{i}" for i in range(len(self.mesh)))
+        return Mesh(np.array(devices).reshape(self.mesh), names, (AxisType.Auto,) * len(self.mesh))
+
+    def _init_live(self):
+        if self._live_mesh is not None:
+            return
+        import jax
+
+        config = hardware(self.mesh)
+        devices = jax.local_devices(backend="gpu")[:math.prod(self.mesh)]
+        if self.target is not None:
+            self.target.validate_devices(devices)
+            devices = [devices[i] for i in self.target.device_ids]
+        if self._model is not None:
+            self._model.validate(config)
+        self.memory_budget = self.memory_budget or int(
             0.95 * min(d.memory_stats()["bytes_limit"] for d in devices)
         )
-        self._lock = threading.RLock()
+        self._config = config
+        self._cache = _path(config, self.cache_dir)
+        self._live_mesh = self._mesh(devices)
+
+    @property
+    def jax_mesh(self):
+        self._init_live()
+        return self._live_mesh
 
     @property
     def cost_model(self):
         with self._lock:
-            if self._model is None:
+            if self._model is None and self._auto:
+                self._init_live()
                 self._model = calibrate(
                     self.mesh, cache_dir=self.cache_dir, force=False
                 )
@@ -226,6 +268,7 @@ class Optimizer:
             k: getattr(self, k)
             for k in (
                 "mesh",
+                "target",
                 "refine",
                 "solver",
                 "timeout",
@@ -244,7 +287,7 @@ class Optimizer:
 
     def _options(self, model, directory):
         solver = _solver_binary(self.solver)
-        env = model.environment()
+        env = Optimizer._prices(model)
         if self.crosscut_file is not None:
             env["XLA_AUTO_SHARDING_CROSSCUT_FILE"] = str(self.crosscut_file)
         # Price first so exact matching compares the costs seen by the solver.
@@ -266,28 +309,28 @@ class Optimizer:
             XLA_IOPDDL_SEED=str(self.seed),
             XLA_AUTO_SHARDING_MEMORY_BUDGET_BYTES=str(self.memory_budget),
         )
+        return Optimizer._compiler_options(self.jax_mesh, env, self._config, self.mesh)
+
+    @staticmethod
+    def _prices(model):
+        return model.environment() if model is not None else {"XLA_AUTO_SHARDING_COST_MODEL": "legacy"}
+
+    @staticmethod
+    def _compiler_options(mesh, env, config, shape):
         options = dict(
             use_auto_spmd_partitioning=True,
-            auto_spmd_partitioning_mesh_shape=self.mesh,
-            auto_spmd_partitioning_mesh_ids=tuple(
-                d.id for d in self.jax_mesh.devices.flat
-            ),
+            auto_spmd_partitioning_mesh_shape=shape,
+            auto_spmd_partitioning_mesh_ids=tuple(d.id for d in mesh.devices.flat),
             iopddl_request=json.dumps(env, sort_keys=True),
         )
-
-        if self._config.get("legacy_cuda", {}).get("disable_command_buffers"):
+        if (config or {}).get("legacy_cuda", {}).get("disable_command_buffers"):
             options["xla_gpu_enable_command_buffer"] = ""
         return options
 
-    def _compile(self, fn, args, kwargs, model, directory):
+    def _lower(self, fn, args, kwargs, mesh, options):
         import jax
         from jax.sharding import NamedSharding, PartitionSpec
 
-        directory.mkdir(parents=True, exist_ok=True)
-        if (directory / "solution.json").exists():
-            raise FileExistsError(
-                f"Refusing to reuse stale solver output in {directory}"
-            )
         leaves, tree = jax.tree.flatten((args, kwargs))
         if not leaves:
             raise ValueError(
@@ -302,7 +345,7 @@ class Optimizer:
             aval = jax.typeof(x) if not isinstance(x, jax.ShapeDtypeStruct) else x
             sharding = getattr(x, "sharding", None)
             if isinstance(sharding, NamedSharding):
-                if sharding.mesh != self.jax_mesh:
+                if sharding.mesh != mesh:
                     raise CostModelMismatchError(
                         "Use optimizer.jax_mesh for named input shardings"
                     )
@@ -317,15 +360,18 @@ class Optimizer:
         if not anchored:
             i = min(range(len(specs)), key=lambda i: specs[i].size)
             specs[i] = specs[i].update(
-                sharding=NamedSharding(self.jax_mesh, PartitionSpec())
+                sharding=NamedSharding(mesh, PartitionSpec())
             )
         a, kw = tree.unflatten(specs)
-        with jax.set_mesh(self.jax_mesh):
-            executable = (
-                jax.jit(fn, compiler_options=self._options(model, directory))
-                .lower(*a, **kw)
-                .compile()
-            )
+        with jax.set_mesh(mesh):
+            return jax.jit(fn, compiler_options=options).lower(*a, **kw)
+
+    def _compile(self, fn, args, kwargs, model, directory):
+        directory.mkdir(parents=True, exist_ok=True)
+        if (directory / "solution.json").exists():
+            raise FileExistsError(f"Refusing to reuse stale solver output in {directory}")
+        mesh = self.jax_mesh
+        executable = self._lower(fn, args, kwargs, mesh, self._options(model, directory)).compile()
         solution = json.loads((directory / "solution.json").read_text())
         if solution.get("status") not in ("feasible", "optimal"):
             raise RuntimeError(f"Unusable solver status: {solution.get('status')}")
@@ -337,15 +383,8 @@ class Optimizer:
             solution.get("proven_optimal", False)
             or solution.get("native_status") == "OPTIMAL",
         )
-        memory = executable.memory_analysis()
-        peak = (
-            memory.argument_size_in_bytes
-            + memory.temp_size_in_bytes
-            + max(0, memory.output_size_in_bytes - memory.alias_size_in_bytes)
-        )
-        hlo = directory / "final.hlo"
-        hlo.write_text(executable.as_text())
-        cov = analyze(hlo, model)
+        peak = self._compiled_peak(executable)
+        cov = self._coverage(executable, model, directory)
         count = 0
         if self.crosscuts:
             count = len(json.loads((directory / "crosscuts.json").read_bytes())["links"])
@@ -353,14 +392,159 @@ class Optimizer:
             with self.crosscut_file.open("rb") as stream:
                 stream.readline()
                 count = int(stream.readline())
+        assignment = None
+        graph_path = directory / "problem.json"
+        if graph_path.is_file():
+            graph = graph_path.read_bytes()
+            vector = tuple(solution["strategies"])
+            score, live = validate_assignment(json.loads(graph)["problem"], vector)
+            pairs = self._read_pairs(self.crosscut_file) if self.crosscut_file else ()
+            assignment = Assignment(vector, graph_digest(graph), score, live, self.mesh, pairs)
         return Plan(executable, model, cov, solver, int(solution["max_usage"]), peak, 0,
-                    crosscut_count=count)
+                    crosscut_count=count, assignment=assignment)
+
+    @staticmethod
+    def _compiled_peak(executable):
+        memory = executable.memory_analysis()
+        return (memory.argument_size_in_bytes + memory.temp_size_in_bytes
+                + max(0, memory.output_size_in_bytes - memory.alias_size_in_bytes))
+
+    @staticmethod
+    def _coverage(executable, model, directory):
+        hlo = directory / "final.hlo"
+        hlo.write_text(executable.as_text())
+        if model is None or "kernel" not in model.profile:
+            return Coverage(0, 0, 0, (), (), (), 0, ())
+        return analyze(hlo, model)
+
+    @staticmethod
+    def _read_pairs(path):
+        with Path(path).open("rb") as stream:
+            stream.readline()
+            count = int(stream.readline())
+            pairs = tuple(tuple(map(int, row.split())) for row in stream)
+        if count != len(pairs):
+            raise ValueError("Malformed crosscut file")
+        return pairs
+
+    @staticmethod
+    def _replicate_args(args, mesh, indices):
+        import jax
+        from jax.sharding import NamedSharding, PartitionSpec
+
+        packed = list(args)
+        sharding = NamedSharding(mesh, PartitionSpec())
+
+        def replicate(value):
+            aval = value if isinstance(value, jax.ShapeDtypeStruct) else jax.typeof(value)
+            return jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=sharding,
+                                      weak_type=aval.weak_type)
+
+        for i in indices:
+            packed[i] = jax.tree.map(replicate, packed[i])
+        return tuple(packed)
+
+    def export(self, fn, *args, replicated_args=(), **kwargs):
+        """Export the priced graph and native XLA request without running a solver."""
+        from ._compiler import RequestExported
+        from .crosscuts import _roles, match, write_crosscuts
+
+        if self.fused_int8:
+            raise ValueError("Offline request export needs prices defined in the CostModel")
+        with self._lock, tempfile.TemporaryDirectory(prefix="iopddl-export-") as work:
+            folder = Path(work)
+            model = self.cost_model
+            target = self.target or (model.target if model else None)
+            mesh = self._mesh(target.offline_devices()) if target else self.jax_mesh
+            args = self._replicate_args(args, mesh, replicated_args)
+            env = self._prices(model)
+            env.update(XLA_AUTO_SHARDING_SOLVER="ortools",
+                       XLA_AUTO_SHARDING_MEMORY_BUDGET_BYTES=str(self.memory_budget))
+            if target:
+                env["IOPDDL_OFFLINE_TARGET"] = json.dumps(asdict(target))
+            config = model.profile.get("hardware") if model else None
+            if config is None:
+                config = self._config
+
+            def export_pass(name, links=None, collect_hlo=False):
+                root = folder / name
+                root.mkdir()
+                output = root / "request.pb"
+                settings = env | {
+                    "XLA_IOPDDL_REQUEST_OUT": str(output), "XLA_IOPDDL_DUMP_DIR": str(root),
+                }
+                if links:
+                    settings["XLA_AUTO_SHARDING_CROSSCUT_FILE"] = str(links)
+                if collect_hlo:
+                    settings["IOPDDL_EXPORT_HLO"] = "1"
+                options = self._compiler_options(mesh, settings, config, self.mesh)
+                try:
+                    self._lower(fn, args, kwargs, mesh, options).compile()
+                except RequestExported:
+                    return output.with_suffix(".pb.json"), output
+                raise RuntimeError("The installed JAX compiler did not export a native request")
+
+            links = self.crosscut_file
+            pairs = self._read_pairs(links) if links else ()
+            if self.crosscuts:
+                graph, untied_request = export_pass("untied", collect_hlo=True)
+                hlo, = (graph.parent / "xla_dump").glob("*before_auto_spmd_sharding.txt")
+                doc = json.loads(graph.read_bytes())
+                roles = _roles(doc["reference_plan"], hlo, r"(?:^|[_.])(?:layers?|blocks?)[_.]+(\d+)[_.]")
+                pairs = tuple(map(tuple, match(doc, roles,
+                                             mode="relaxed" if self.crosscuts == "combined" else self.crosscuts,
+                                             period=1 if self.crosscuts == "combined" else 2)))
+                if not pairs:
+                    return ShardingProblem(graph.read_bytes(), untied_request.read_bytes(), self.mesh)
+                links = folder / "crosscuts.links"
+                write_crosscuts(graph, links, pairs)
+            graph, request = export_pass("problem", links)
+            return ShardingProblem(graph.read_bytes(), request.read_bytes(), self.mesh, pairs)
+
+    def replay(self, fn, *args, assignment, compiled_memory_budget=None, replicated_args=(), **kwargs):
+        """Compile a saved assignment on the live mesh, without searching again."""
+        if assignment.mesh != self.mesh:
+            raise CostModelMismatchError("Assignment mesh differs from the replay mesh")
+        with self._lock, tempfile.TemporaryDirectory(prefix="iopddl-replay-") as work:
+            folder = Path(work)
+            model = self.cost_model
+            mesh = self.jax_mesh
+            args = self._replicate_args(args, mesh, replicated_args)
+            path = folder / "assignment.json"
+            assignment.save(path)
+            env = self._prices(model)
+            env.update(
+                XLA_AUTO_SHARDING_SOLVER="iopddl",
+                XLA_IOPDDL_SOLVER_PATH=_solver_binary("jax-iopddl-replay"),
+                XLA_IOPDDL_DUMP_DIR=str(folder),
+                XLA_AUTO_SHARDING_MEMORY_BUDGET_BYTES=str(self.memory_budget),
+                IOPDDL_REPLAY_ASSIGNMENT=str(path),
+            )
+            if self.target:
+                env["IOPDDL_REPLAY_ALLOCATOR_BYTES"] = str(self.target.allocator_bytes)
+            if assignment.crosscuts:
+                links = folder / "pairs.txt"
+                links.write_text(str(len(assignment.crosscuts)) + "\n" +
+                                 "".join(f"{a} {b}\n" for a, b in assignment.crosscuts))
+                env["XLA_IOPDDL_REPLAY_CROSSCUT_PAIRS"] = str(links)
+            options = self._compiler_options(mesh, env, self._config, self.mesh)
+            start = time.perf_counter()
+            executable = self._lower(fn, args, kwargs, mesh, options).compile()
+            peak = self._compiled_peak(executable)
+            cap = self.memory_budget if compiled_memory_budget is None else compiled_memory_budget
+            if peak > cap:
+                raise MemoryError(f"Compiled {peak} bytes exceeds budget {cap}")
+            return Plan(executable, model, self._coverage(executable, model, folder),
+                        SolverResult("feasible", assignment.objective, None, None, False),
+                        assignment.live_peak_bytes, peak, time.perf_counter() - start,
+                        crosscut_count=len(assignment.crosscuts), assignment=assignment)
 
     def compile(self, fn, *args, **kwargs):
         with self._lock, tempfile.TemporaryDirectory(prefix="iopddl-plan-") as tmp:
             directory = Path(self.dump_dir or tmp).resolve()
             if (directory / "solution.json").exists():
                 directory = Path(tempfile.mkdtemp(prefix="compile-", dir=directory))
+            self._init_live()
             model = self.cost_model
             if self._auto and self._cache.exists():
                 model = CostModel.load(self._cache)

@@ -12,7 +12,7 @@ marker="${work_dir}/.prepared"
 jax_overlay="${script_dir}/overlays/jax"
 xla_overlay="${script_dir}/overlays/xla"
 
-inputs=("${script_dir}/versions.env" "${script_dir}/live-outputs.patch")
+inputs=("${script_dir}/versions.env" "${script_dir}/live-outputs.patch" "${script_dir}/request-wheel.patch")
 for root in "${jax_overlay}" "${xla_overlay}"; do
   while IFS= read -r -d '' file; do inputs+=("${file}"); done \
     < <(find "${root}" -type f -print0 | sort -z)
@@ -57,6 +57,7 @@ git -C "${xla_dir}" checkout "${AUTOSHARDING_RESTORE_COMMIT}" -- \
 cp -a "${jax_overlay}/." "${jax_dir}/"
 cp -a "${xla_overlay}/." "${xla_dir}/"
 git -C "${xla_dir}" apply "${script_dir}/live-outputs.patch"
+git -C "${jax_dir}" apply "${script_dir}/request-wheel.patch"
 printf '%s\n' "${fingerprint}" > "${marker}"
 
 echo "Prepared JAX: ${jax_dir}"

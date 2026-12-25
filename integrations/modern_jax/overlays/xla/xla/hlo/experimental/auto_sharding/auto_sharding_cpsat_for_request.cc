@@ -53,6 +53,12 @@ limitations under the License.
 
 namespace xla {
 namespace spmd {
+// Set only by the standalone request runner. The compiler uses the normal
+// MPSolver path when the hook is null.
+absl::StatusOr<AutoShardingSolverOutput> (*request_experiment_hook)(
+    operations_research::MPSolver&,
+    const std::vector<std::vector<operations_research::MPVariable*>>&) = nullptr;
+
 
 using ::operations_research::MPConstraint;
 using ::operations_research::MPSolver;
@@ -223,6 +229,7 @@ absl::StatusOr<AutoShardingSolverOutput> SolveAndExtractSolution(
     const std::vector<std::vector<MPVariable*>>& s,
     const std::vector<std::vector<MPVariable*>>& e,
     const MPVariable* overbudget_var, MPSolver& solver) {
+  if (request_experiment_hook) return request_experiment_hook(solver, s);
   auto status = solver.Solve();
   LOG(INFO) << "Solver absl::Status: " << status;
 

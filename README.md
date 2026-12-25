@@ -201,3 +201,48 @@ solver. No separate export or environment configuration is needed.
 A count of zero means no qualifying repetitions were found. See the
 [model and upstream inventory](https://github.com/ti2-group/jax-iopddl/blob/main/docs/UPSTREAM.md) for recognized layer names,
 the direct XLA file interface and the built-in CP-SAT path.
+
+### Separate graph export, CPU solving, and GPU replay
+
+Use the usual `Optimizer.compile` for one-call sharding on a GPU. Its returned
+`Plan.assignment` contains the complete graph-bound strategy vector. For an
+offline pipeline, save the calibration once on CUDA. New calibrations include
+the XLA CUDA target, allocator limit, mesh and device order.
+
+```python
+import jax_iopddl as io
+
+# Calibration on the intended GPU placement:
+io.calibrate((2, 4)).save("v100-2x4.json")
+
+# Export can run on a CPU host with the CUDA compiler wheel installed:
+optimizer = io.Optimizer(cost_model=io.CostModel.load("v100-2x4.json"))
+problem = optimizer.export(step, *abstract_inputs)
+problem.save("gemma-8gpu")
+
+# The matching jaxlib wheel contains the host-only request runner:
+result = io.ShardingProblem.load("gemma-8gpu").solve(
+    solver="xla_request", seed=1, workers=8, timeout=3600,
+    checkpoints=(300, 1800, 3600),
+)
+result.save("seed-1.json")
+
+# Replay on the same placement:
+checkpoint = result.checkpoints[3600]
+if checkpoint is not None:
+    plan = optimizer.replay(step, *abstract_inputs, assignment=checkpoint.assignment)
+```
+
+For offline export with XLA's default prices, use
+`Optimizer(target=cuda_target, cost_model=None)`. Capture a live target with
+`CudaTarget.from_visible_devices(mesh)`. With visible CUDA devices and no
+explicit mesh, `Optimizer()` uses a one-dimensional mesh over the local devices.
+For an older saved calibration, use `model.with_target(cuda_target)` to add
+the target while retaining its measurements.
+
+The native request runner uses the built-in XLA request formulation.
+Checkpoints select the lowest exact graph objective of the feasible
+incumbents published by each cutoff. The distinct solver return is
+`result.returned`. Replay verifies the compiler's reconstructed graph before
+using an assignment. The existing external `cp_sat` backend continues to
+support the contest formulation.

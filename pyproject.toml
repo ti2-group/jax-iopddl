@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jax-iopddl"
-version = "0.1.0rc5"
+version = "0.1.0rc6"
 description = "Hardware-calibrated automatic JAX sharding with IOPDDL"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -21,3 +21,4 @@ packages = ["jax_iopddl"]
 jax-iopddl-int8 = "jax_iopddl.solve_int8_dequantization:main"
 jax-iopddl-crosscuts = "jax_iopddl.crosscuts:main"
 jax-iopddl-crosscut-solver = "jax_iopddl.crosscuts:solve"
+jax-iopddl-replay = "jax_iopddl.staged:replay_solver"
