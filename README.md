@@ -5,14 +5,31 @@ Patched JAX and OpenXLA wheels with the IOPDDL automatic sharding solver.
 
 ## CPU contest experiments
 
-The 0.1.0rc9 Linux x86-64 API wheel includes `iopddl` and
-`jax-iopddl-contest`. A CPU-only experiment environment can install both
-without loading JAX, jaxlib or CUDA. In a CPython 3.12 virtual environment run
+The Linux x86-64 API wheel (0.1.0rc10) contains the static `iopddl`
+solver, the OR-Tools 9.12 `jax-iopddl-contest` executable and the
+`_toulbar` lower-bound extension. In a clean CPython 3.12 environment
+you can run the CPU tools without installing JAX or CUDA.
 
 ```bash
-python -m pip install --no-deps /path/to/jax_iopddl-0.1.0rc9-cp312-cp312-linux_x86_64.whl
+python -m pip install --no-deps /path/to/jax_iopddl-0.1.0rc10-cp312-cp312-manylinux_2_28_x86_64.whl
 jax-iopddl-contest --version
+python -c 'import _toulbar; print(_toulbar.__file__)'
+iopddl example.json 5 -m node
+iopddl example.json 5 -w global
+iopddl example.json 5 -m bundle
 ```
+
+The adaptive node solver is still the default. `-w nodes` selects it
+explicitly. [The historical global ablation](https://github.com/ti2-group/iopddl_experiments/blob/3a300c7ef59805120f056258e374d2bb60d6c279/solver/main.cpp#L1856-L1920)
+shares the randomized first sweep, then assigns one common weight to
+all nodes in each trial. The current solver retains its incumbent validation
+and timing behavior. The global tuner and `-m bundle` are mutually exclusive.
+
+The [bounds extension](bounds/toulbar.cpp) uses the bundled Toulbar2
+sources with separate compile flags for dual callbacks. It exposes the
+same `_toulbar.solve` interface as the standalone `iopddl-toulbar`
+distribution. Install only one provider per environment. The independent
+CP-SAT lower-bound scripts also require the Python `ortools` package.
 
 The [contest build](integrations/contest/README.md) adds an independent
 JSON entry point for the original XLA problem formulation. The optimizer

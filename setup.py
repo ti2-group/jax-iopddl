@@ -4,14 +4,29 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
-from setuptools import Distribution, setup
+from setuptools import Extension, setup
+from setuptools.command.build_ext import build_ext
 from distutils.command.build_scripts import build_scripts
 
 
-class NativeDistribution(Distribution):
-    def has_ext_modules(self):
-        return True
+class Bounds(build_ext):
+    def build_extension(self, ext):
+        # Build the single-process lower-bound driver separately. The solver
+        # executable uses different compiler flags and its own OpenMP runtime.
+        target = Path(self.get_ext_fullpath(ext.name)).resolve()
+        build = Path(self.build_temp).resolve() / "bounds"
+        root = Path(__file__).parent.resolve()
+        subprocess.run(
+            ["cmake", "-S", root / "bounds", "-B", build, "-DCMAKE_BUILD_TYPE=Release",
+             f"-DPython_EXECUTABLE={sys.executable}",
+             f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={target.parent}"], check=True,
+        )
+        subprocess.run(["cmake", "--build", build, "--target", "_toulbar",
+                        "--parallel", os.getenv("BUILD_JOBS", "4")], check=True)
+        if not target.is_file():
+            raise RuntimeError(f"Missing lower-bound extension: {target}")
 
 
 class Solver(build_scripts):
@@ -30,6 +45,8 @@ class Solver(build_scripts):
                 ["cmake", "--build", "build", "--target", "iopddl", "-j4"], check=True
             )
             solver = "build/iopddl"
+        if "-w <nodes|global>" not in subprocess.check_output([solver, "-h"], text=True):
+            raise RuntimeError("The static solver lacks the global penalty ablation")
         shutil.copy(solver, Path(self.build_dir) / "iopddl")
 
         with TemporaryDirectory() as temp:
@@ -50,7 +67,8 @@ class Solver(build_scripts):
 
 
 setup(
-    distclass=NativeDistribution,
+    ext_modules=[Extension("_toulbar", sources=[])],
+    license_files=["LICENSE.md", "toulbar/LICENSE"],
     scripts=["build/iopddl", "build/jax-iopddl-contest"],
-    cmdclass={"build_scripts": Solver},
+    cmdclass={"build_scripts": Solver, "build_ext": Bounds},
 )

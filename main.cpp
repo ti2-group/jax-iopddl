@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #include <atomic>
 #include "sysinfo.h"
+#include "global_penalty.h"
 #include <cstdio>
 #include <cstdlib>
 #include <sys/types.h>
@@ -2398,9 +2399,9 @@ public:
     // optimizer's bs.iterations advances only when a batch provides enough
     // evidence to update weights, so it is not suitable as a convergence-axis
     // label: consecutive one-sided batches would otherwise be merged.
-    trace_result("node", t.id, static_cast<int>(num_updates.load()) + 1, problem, wr);
+    trace_result(active_method, t.id, static_cast<int>(num_updates.load()) + 1, problem, wr);
     if (t.id >= 0) {
-      update_intervall(problem, node_max_concurrent_usages, wr, t.id);
+      if (active_method != "global") update_intervall(problem, node_max_concurrent_usages, wr, t.id);
       results[t.id] = wr;
     }
     task_mutex.lock();
@@ -2441,21 +2442,28 @@ public:
           completion_coordinator != nullptr ? completion_coordinator->broken_count() : 0,
           completion_coordinator != nullptr ? completion_coordinator->feasible_count() : 0,
           completion_coordinator != nullptr ? completion_coordinator->finished_count() : completed};
-      // Reaching this branch already means the manager has received all seven
-      // task results. Empty or timed-out results are ignored by the updater,
-      // but must never prevent the round's valid results from updating weights.
-      update_usages_func(problem, allowed, num_usage_intervals, usages, results,
-                         node_max_concurrent_usages, bs);
+      bool updated = true;
+      if (active_method == "global") {
+        std::vector<int> broken;
+        for (const auto& result : results) broken.push_back(result.broken);
+        // As in the original ablation, a timeout discards the whole sweep.
+        updated = std::find(broken.begin(), broken.end(), TIME_ERROR) == broken.end() &&
+                  update_global_penalties(usages.node_usage_weights, broken);
+      } else {
+        update_usages_func(problem, allowed, num_usage_intervals, usages, results,
+                           node_max_concurrent_usages, bs);
+      }
       {
         std::lock_guard<std::mutex> output_lock(trace_mutex);
-        std::cout << "# NODE_ROUND iteration=" << (num_updates + 1)
+        std::cout << (active_method == "global" ? "# GLOBAL_ROUND" : "# NODE_ROUND")
+                  << " iteration=" << (num_updates + 1)
                   << " useful_results=" << evidence.useful
                   << " required=" << num_usage_intervals
                   << " broken_results=" << evidence.broken
                   << " feasible_results=" << evidence.feasible
                   << " finished_results=" << evidence.finished
                   << " boundary_ready=" << (evidence.broken > 0 && evidence.feasible > 0 ? 1 : 0)
-                  << " weights_updated=1"
+                  << " weights_updated=" << updated
                   << std::endl;
       }
       if (completion_coordinator != nullptr) completion_coordinator->reset();
@@ -2866,6 +2874,7 @@ void greedy_wcsp(const Problem &problem, const Greedy_Result &min_usage_rs, int 
 struct CmdOptions {
   std::string problemPath;
   std::string method = "node";
+  std::string weights;
   double timeout = 60;
   int seed = 1;
   int solver_timeout_start = 12;
@@ -2896,6 +2905,7 @@ void printHelp(const char *progName) {
             << "  -t <timeoutWCSP>       Set the timeout in seconds for internal WCSP solver (default: 12)\n"
             << "  -j <numForks>          Set the number of forks for parallelism (default: 8)\n"
             << "  -m, --method <name>    Optimizer: node or bundle (default: node)\n"
+            << "  -w <nodes|global>      Penalty tuning for the node optimizer (default: nodes)\n"
             << "  -q                     Quiet mode (do not print node strategies)\n"
             << "  \n"
             << "Usage Examples:\n"
@@ -2917,7 +2927,7 @@ CmdOptions parseCommandLine(int argc, char *argv[]) {
       solution_output_path = argv[i];
     } else if (arg == "-q") {
       opts.silent = true;
-    } else if (arg == "-s" || arg == "-t" || arg == "-j" || arg == "-m" || arg == "--method") {
+    } else if (arg == "-s" || arg == "-t" || arg == "-j" || arg == "-w" || arg == "-m" || arg == "--method") {
       if (++i >= argc) {
         std::cerr << "Error: Missing value for " << arg << ".\n";
         printHelp(argv[0]);
@@ -2925,6 +2935,12 @@ CmdOptions parseCommandLine(int argc, char *argv[]) {
       }
       if (arg == "-m" || arg == "--method") {
         opts.method = argv[i];
+      } else if (arg == "-w") {
+        opts.weights = argv[i];
+        if (opts.weights != "nodes" && opts.weights != "global") {
+          std::cerr << "Error: -w expects nodes or global.\n";
+          std::exit(EXIT_FAILURE);
+        }
       } else {
         const int value = std::atoi(argv[i]);
         if (arg == "-s") opts.seed = value;
@@ -2962,6 +2978,10 @@ CmdOptions parseCommandLine(int argc, char *argv[]) {
               << ". Expected node or bundle.\n";
     std::exit(EXIT_FAILURE);
   }
+  if (!opts.weights.empty() && opts.method != "node") {
+    std::cerr << "Error: -w only applies to the node optimizer.\n";
+    std::exit(EXIT_FAILURE);
+  }
   return opts;
 }
 
@@ -2989,7 +3009,10 @@ int main(int argc, char *argv[]) {
     exit(1);
   }
   bool is_print_vector = !options.silent;
-  active_method = options.method;
+  active_method = options.weights == "global" ? "global" : options.method;
+  if (!options.weights.empty()) {
+    std::cout << "# Weight tuner option set to: " << options.weights << std::endl;
+  }
   solution_seed = global_seed;
   solution_num_forks = num_of_process_forks;
   solution_wcsp_timeout_seconds = solver_timout_start;

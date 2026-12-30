@@ -150,6 +150,8 @@ jobs:
           smoke/bin/python -m pip install dist/*.whl
           JAX_PLATFORMS=cpu smoke/bin/python -c 'import jax; print(jax.__version__, jax.devices())'
           export PATH="$PWD/smoke/bin:$PATH" JAX_PLATFORMS=cpu
+          smoke/bin/python source/tests/test_bounds.py
+          smoke/bin/python source/tests/test_penalty_cli.py "$PWD/smoke/bin/iopddl"
           python source/tests/test_contest.py
           python source/tests/test_api.py
           python source/tests/test_crosscuts.py "$PWD/smoke/bin/iopddl"

@@ -1,7 +1,7 @@
 # CPU contest runner
 
 The standard Linux API wheel build packages this executable alongside
-the static IOPDDL solver. Users install one wheel for both contest
+the static IOPDDL solver and the Python bounds extension. Users install one wheel for both contest
 experiments. There is no separate contest package.
 
 The compiler and offline JAX APIs use the request formulation. Contest
@@ -33,6 +33,8 @@ export BAZEL_PATH=/absolute/path/to/bazel
 python -m pip wheel --no-deps . -w dist
 python -m pip install --no-deps dist/jax_iopddl-*.whl
 python tests/test_contest.py
+python tests/test_bounds.py
+python tests/test_penalty_cli.py "$(command -v iopddl)"
 ```
 
 For a cluster build, preparation and compilation can run on different
@@ -40,6 +42,8 @@ nodes with a shared filesystem. Run `bash integrations/contest/prepare.sh
 /path/to/new-directory`, then `bash integrations/contest/build.sh
 /path/to/new-directory "$BAZEL_PATH"`. Set `IOPDDL_CONTEST_BINARY` to the
 absolute path of the resulting `jax-iopddl-contest` when building the wheel.
-`IOPDDL_STATIC_BINARY` can point to the previously verified static `iopddl`
-when preserving the reference solver bit for bit. These inputs affect only
+`IOPDDL_STATIC_BINARY` can point to the verified static `iopddl`
+with `-w global` support. For older glibc toolchains that fail to start a
+static PIE, build this executable with `-DIOPDDL_STATIC_SOLVER=ON
+-DIOPDDL_STATIC_PIE=OFF` and run the CTest suite before packaging. These inputs affect only
 the build. The wheel contains both executables.

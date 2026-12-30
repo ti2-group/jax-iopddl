@@ -41,13 +41,28 @@ if(IOPDDL_STATIC_SOLVER)
     message(FATAL_ERROR "The static solver requires GNU C++ on Linux")
   endif()
   # This is a separate CPU process. JAX and its CUDA plugins stay dynamic.
-  target_link_options(iopddl PRIVATE -static-pie)
+  option(IOPDDL_STATIC_PIE "Use position-independent static linking" ON)
+  if(IOPDDL_STATIC_PIE)
+    target_link_options(iopddl PRIVATE -static-pie)
+  else()
+    # Older glibc sysroots can fail inside _dl_relocate_static_pie at startup.
+    target_link_options(iopddl PRIVATE -static -no-pie)
+  endif()
 endif()
 target_link_libraries(iopddl PRIVATE tb2-archive sysinfo)
+if(IOPDDL_STATIC_SOLVER)
+  # On glibc before 2.34, the static OpenMP allocator needs libdl after libgomp.
+  target_link_libraries(iopddl PRIVATE gomp ${CMAKE_DL_LIBS})
+endif()
 target_include_directories(iopddl PRIVATE "toulbar/src")
 
 if(BUILD_TESTING)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_executable(test_global_penalty tests/test_global_penalty.cpp)
+  add_test(NAME global_penalty COMMAND test_global_penalty)
+  add_test(NAME penalty_cli
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_penalty_cli.py"
+            "$<TARGET_FILE:iopddl>")
   add_test(NAME solver_protocol
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_solver_protocol.py"
             "$<TARGET_FILE:iopddl>" "${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
