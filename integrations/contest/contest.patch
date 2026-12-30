@@ -1,0 +1,135 @@
+--- a/auto_sharding_cpsat_for_problem.cc
++++ b/auto_sharding_cpsat_for_problem.cc
+@@ -13,7 +13,8 @@
+ limitations under the License.
+ ==============================================================================*/
+ 
+-#include "xla/hlo/experimental/auto_sharding/auto_sharding_solver.h"
++#include "xla/hlo/experimental/auto_sharding/contest_solver.h"
++#include "xla/hlo/experimental/auto_sharding/contest_observer.h"
+ 
+ #include <algorithm>
+ #include <cstddef>
+@@ -98,7 +99,7 @@
+     const std::vector<std::vector<MPVariable*>>& s,
+     const std::vector<std::vector<MPVariable*>>& e,
+     const MPVariable* overbudget_var, MPSolver& solver) {
+-  auto status = solver.Solve();
++  auto status = SolveContest(solver, s);
+   LOG(INFO) << "Solver absl::Status: " << status;
+ 
+   bool is_optimal = false;
+@@ -214,6 +215,75 @@
+                                   .is_optimal = is_optimal};
+ }
+ 
++// Canonical covers of [begin, end) use disjoint tree nodes. Each occupied
++// segment carries its local usage plus its nearest occupied ancestor's sum.
++// Uses the same units and continuous auxiliary variables as AddMemoryTerms.
++void AddSegmentMemory(const iopddl::Problem& problem, MPSolver& solver,
++                      const std::vector<std::vector<MPVariable*>>& s) {
++  const double limit = *problem.usage_limit;
++  CHECK_GT(limit, 0);
++  std::vector<int64_t> times;
++  for (const auto& node : problem.nodes) {
++    const auto [begin, end] = node.interval;
++    if (begin < end) {
++      times.push_back(begin);
++      times.push_back(end);
++    }
++  }
++  std::sort(times.begin(), times.end());
++  times.erase(std::unique(times.begin(), times.end()), times.end());
++  if (times.empty()) return;
++  size_t leaves = 1;
++  while (leaves < times.size() - 1) leaves *= 2;
++  auto leaf = [&](int64_t t) {
++    return leaves + (std::lower_bound(times.begin(), times.end(), t) -
++                     times.begin());
++  };
++
++  std::vector<std::vector<size_t>> members(2 * leaves);
++  for (size_t i = 0; i < problem.nodes.size(); ++i) {
++    const auto [begin, end] = problem.nodes[i].interval;
++    if (begin >= end) continue;
++    size_t left = leaf(begin);
++    size_t right = leaf(end);
++    while (left < right) {
++      if (left % 2) members[left++].push_back(i);
++      if (right % 2) members[--right].push_back(i);
++      left /= 2;
++      right /= 2;
++    }
++  }
++
++  std::vector<MPVariable*> prefix(2 * leaves, nullptr);
++  int rows = 0;
++  for (size_t id = 1; id < members.size(); ++id) {
++    MPVariable* parent = prefix[id / 2];
++    if (members[id].empty()) {
++      prefix[id] = parent;
++      continue;
++    }
++    ++rows;
++    // At leaves enforce the cap directly, with no extra variable.
++    auto* row = solver.MakeRowConstraint(-MPSolver::infinity(),
++                                         id < leaves ? 0.0 : kMemoryMultiplier);
++    if (id < leaves) {
++      prefix[id] = solver.MakeNumVar(0, kMemoryMultiplier, "");
++      row->SetCoefficient(prefix[id], -1);
++    }
++    if (parent) row->SetCoefficient(parent, 1);
++    for (size_t i : members[id]) {
++      for (size_t j = 0; j < s[i].size(); ++j) {
++        double usage = problem.nodes[i].strategies[j].usage;
++        if (!usage) continue;
++        usage /= limit / kMemoryMultiplier;
++        auto* var = s[i][j];
++        row->SetCoefficient(var, row->GetCoefficient(var) + usage);
++      }
++    }
++  }
++  LOG(INFO) << "Segment memory rows: " << rows;
++}
++
+ // Given the live matrix and memory costs (for nodes or edges), reduce terms and
+ // create constrained variables for the subsequent groups.
+ std::optional<std::pair<int64_t, int64_t>> ReduceMemoryTerms(
+@@ -391,7 +461,7 @@
+   const std::vector<iopddl::Edge> deduplicated_edges =
+       GetDeduplicatedEdges(problem);
+   const size_t num_edges = deduplicated_edges.size();
+-  const int num_workers = 32;
++  const int num_workers = 8;
+   // SAT or SCIP
+ #ifdef PLATFORM_GOOGLE
+   std::unique_ptr<MPSolver> solver(MPSolver::CreateSolver("SAT"));
+@@ -421,7 +491,10 @@
+         solver->SetTimeLimit(params.solver_timeout);
+       }
+     }
+-    solver->SetSolverSpecificParametersAsString(solver_parameter_str);
++    const char* seed = std::getenv("IOPDDL_SEED");
++    CHECK(seed && !params.deterministic_mode);
++    absl::StrAppend(&solver_parameter_str, ",random_seed:", seed);
++    CHECK(solver->SetSolverSpecificParametersAsString(solver_parameter_str));
+   }
+   // Create variables
+   std::vector<std::vector<MPVariable*>> s(problem.nodes.size());
+@@ -591,7 +664,15 @@
+     }
+   }
+   // c.
+-  if (problem.usage_limit.has_value()) {
++  const char* encoding = std::getenv("IOPDDL_ENCODING");
++  CHECK(encoding);
++  const bool segment = std::string(encoding) == "segment";
++  CHECK(segment || std::string(encoding) == "native");
++  std::cout << "ENCODING " << encoding << std::endl;
++  if (segment && problem.usage_limit.has_value()) {
++    CHECK(!overbudget_var);
++    AddSegmentMemory(problem, *solver, s);
++  } else if (problem.usage_limit.has_value()) {
+     std::vector<std::pair<int64_t, int64_t>> reduced_intervals_nodes;
+     absl::flat_hash_set<int64_t> reduced_times;
+     std::vector<MPVariable*> group_node_vars;

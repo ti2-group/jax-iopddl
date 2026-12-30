@@ -1,0 +1,34 @@
+
+# Private to the opt-in CPU contest build. Keep the normal request target intact.
+xla_cc_binary(
+    name = "iopddl_contest",
+    srcs = [
+        "contest_driver.cc",
+        "contest_json.hpp",
+        "contest_observer.h",
+        "contest_problem.cc",
+        "contest_solver.h",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":auto_sharding_iopddl",
+        ":auto_sharding_proto_cc",
+        ":auto_sharding_solver",
+        ":auto_sharding_strategy",
+        ":iopddl_lib",
+        "//xla:util",
+        "@com_google_absl//absl/container:btree",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/time",
+        "@com_google_ortools//ortools/base",
+        "@com_google_ortools//ortools/linear_solver",
+        "@com_google_ortools//ortools/linear_solver:linear_solver_cc_proto",
+        "@com_google_ortools//ortools/linear_solver/proto_solver:sat_proto_solver",
+        "@tsl//tsl/platform:fingerprint",
+    ],
+)

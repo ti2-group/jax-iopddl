@@ -12,7 +12,7 @@ marker="${work_dir}/.prepared"
 jax_overlay="${script_dir}/overlays/jax"
 xla_overlay="${script_dir}/overlays/xla"
 
-inputs=("${script_dir}/versions.env" "${script_dir}/live-outputs.patch" "${script_dir}/request-wheel.patch")
+inputs=("${script_dir}/prepare_sources.sh" "${script_dir}/versions.env" "${script_dir}/live-outputs.patch" "${script_dir}/request-wheel.patch")
 for root in "${jax_overlay}" "${xla_overlay}"; do
   while IFS= read -r -d '' file; do inputs+=("${file}"); done \
     < <(find "${root}" -type f -print0 | sort -z)
@@ -24,7 +24,7 @@ fingerprint="$({
 
 mkdir -p "${work_dir}"
 if [[ -f "${marker}" ]]; then
-  if [[ -d "${jax_dir}/.git" && -d "${xla_dir}/.git" && \
+  if [[ -f "${jax_dir}/MODULE.bazel" && -f "${xla_dir}/MODULE.bazel" && \
         "$(<"${marker}")" == "${fingerprint}" ]]; then
     echo "Sources already prepared in ${work_dir}"
     exit 0
@@ -45,14 +45,19 @@ checkout_commit() {
   git -C "${destination}" checkout --detach "${commit}"
 }
 
-checkout_commit https://github.com/jax-ml/jax.git "${jax_dir}" "${JAX_COMMIT}"
-checkout_commit https://github.com/openxla/xla.git "${xla_dir}" "${XLA_COMMIT}"
-git -C "${xla_dir}" fetch --depth=1 origin "${AUTOSHARDING_RESTORE_COMMIT}"
-git -C "${xla_dir}" checkout "${AUTOSHARDING_RESTORE_COMMIT}" -- \
-  xla/hlo/experimental/auto_sharding
-# Use only the native request CP-SAT model from the restored tree.
-rm -f -- "${xla_dir}/xla/hlo/experimental/auto_sharding/auto_sharding_cpsat_for_problem.cc" \
-  "${xla_dir}/xla/hlo/experimental/auto_sharding/auto_sharding_cpsat_for_problem_test.cc"
+pkg=xla/hlo/experimental/auto_sharding
+if [[ -n ${JAX_IOPDDL_SOURCE_CACHE:-} ]]; then
+  # Read only the pinned trees, including when a cluster checkout is shallow.
+  mkdir "${jax_dir}" "${xla_dir}"
+  git -C "$JAX_IOPDDL_SOURCE_CACHE/jax" archive "$JAX_COMMIT" | tar -xf - -C "$jax_dir"
+  git -C "$JAX_IOPDDL_SOURCE_CACHE/xla" archive "$XLA_COMMIT" | tar -xf - -C "$xla_dir"
+  git -C "$JAX_IOPDDL_SOURCE_CACHE/xla" archive "$AUTOSHARDING_RESTORE_COMMIT" "$pkg" | tar -xf - -C "$xla_dir"
+else
+  checkout_commit https://github.com/jax-ml/jax.git "${jax_dir}" "${JAX_COMMIT}"
+  checkout_commit https://github.com/openxla/xla.git "${xla_dir}" "${XLA_COMMIT}"
+  git -C "${xla_dir}" fetch --depth=1 origin "${AUTOSHARDING_RESTORE_COMMIT}"
+  git -C "${xla_dir}" checkout "${AUTOSHARDING_RESTORE_COMMIT}" -- "$pkg"
+fi
 
 # These snapshots are the audited final sources, not another historical patch
 # sequence. This also makes the deployment independent of patch application

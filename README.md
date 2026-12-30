@@ -3,6 +3,23 @@
 Patched JAX and OpenXLA wheels with the IOPDDL automatic sharding solver.
 [Download the preview bundles](https://github.com/ti2-group/jax-iopddl/releases/tag/v0.1.0-rc.5).
 
+## CPU contest experiments
+
+The 0.1.0rc9 Linux x86-64 API wheel includes `iopddl` and
+`jax-iopddl-contest`. A CPU-only experiment environment can install both
+without loading JAX, jaxlib or CUDA. In a CPython 3.12 virtual environment run
+
+```bash
+python -m pip install --no-deps /path/to/jax_iopddl-0.1.0rc9-cp312-cp312-linux_x86_64.whl
+jax-iopddl-contest --version
+```
+
+The [contest build](integrations/contest/README.md) adds an independent
+JSON entry point for the original XLA problem formulation. The optimizer
+and staged JAX APIs keep using the request runner in the matching jaxlib
+wheel. The CUDA bundle instructions below still apply to those APIs.
+Earlier preview wheels remain unchanged.
+
 ## Install on Linux x86-64
 
 Use CPython 3.12 and an NVIDIA driver compatible with your CUDA version.
