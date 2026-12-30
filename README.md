@@ -1,17 +1,17 @@
 # JAX IOPDDL
 
 Patched JAX and OpenXLA wheels with the IOPDDL automatic sharding solver.
-[Download the preview bundles](https://github.com/ti2-group/jax-iopddl/releases/tag/v0.1.0-rc.10).
+[Download the preview bundles](https://github.com/ti2-group/jax-iopddl/releases/tag/v0.1.0-rc.11).
 
 ## CPU contest experiments
 
-The Linux x86-64 API wheel (0.1.0rc10) contains the static `iopddl`
+The Linux x86-64 API wheel (0.1.0rc11) contains the static `iopddl`
 solver, the OR-Tools 9.12 `jax-iopddl-contest` executable and the
 `_toulbar` lower-bound extension. In a clean CPython 3.12 environment
 you can run the CPU tools without installing JAX or CUDA.
 
 ```bash
-python -m pip install --no-deps /path/to/jax_iopddl-0.1.0rc10-cp312-cp312-manylinux_2_28_x86_64.whl
+python -m pip install --no-deps /path/to/jax_iopddl-0.1.0rc11-cp312-cp312-manylinux_2_28_x86_64.whl
 jax-iopddl-contest --version
 python -c 'import _toulbar; print(_toulbar.__file__)'
 iopddl example.json 5 -m node
@@ -24,6 +24,13 @@ explicitly. [The historical global ablation](https://github.com/ti2-group/iopddl
 shares the randomized first sweep, then assigns one common weight to
 all nodes in each trial. The current solver retains its incumbent validation
 and timing behavior. The global tuner and `-m bundle` are mutually exclusive.
+
+For greedy ablation data, add `--trace-greedy` to the command. The solver
+prints one `# Solver time:` record for each completed feasible refinement,
+including the time in the inner solve, time in greedy refinement, integer
+cost before and after the pass, round number and elapsed wall time at the
+end of the pass. All times are in seconds. Background greedy search and
+exact solves have no such pass. The flag is off by default.
 
 The [bounds extension](bounds/toulbar.cpp) uses the bundled Toulbar2
 sources with separate compile flags for dual callbacks. It exposes the
@@ -53,7 +60,7 @@ Hardware support for individual kernels and data types varies.
 ```bash
 set -e
 cuda=12  # or 13
-base=https://github.com/ti2-group/jax-iopddl/releases/download/v0.1.0-rc.10
+base=https://github.com/ti2-group/jax-iopddl/releases/download/v0.1.0-rc.11
 bundle=jax-iopddl-cuda${cuda}-cp312-linux-x86_64
 curl -fLSs "$base/$bundle.tar.gz" -o "$bundle.tar.gz"
 curl -fLSs "$base/SHA256SUMS" -o SHA256SUMS
@@ -72,7 +79,7 @@ python -c 'import jax; print(jax.devices("gpu"))'
 For versions published on PyPI, download and verify the matching CUDA bundle
 as above. From the extracted directory, pass the four patched JAX wheels to
 pip and request the matching PyPI package version. Set `version` to the
-package version for that release, such as `0.1.0rc10` for `v0.1.0-rc.10`.
+package version for that release, such as `0.1.0rc11` for `v0.1.0-rc.11`.
 
 ```bash
 python -m pip install "jax-iopddl==$version" ./jax-*.whl ./jaxlib-*.whl \
@@ -198,8 +205,8 @@ with a warning for absolute prediction error above 25% of the median.
 ## Releases
 
 Set the version in `pyproject.toml`, then tag the release commit with the
-matching `v` tag and push the tag. For example, use `v0.1.0-rc.10` for
-`0.1.0rc10`. The workflow builds and tests both CUDA bundles, publishes them
+matching `v` tag and push the tag. For example, use `v0.1.0-rc.11` for
+`0.1.0rc11`. The workflow builds and tests both CUDA bundles, publishes them
 to GitHub Releases, then publishes the tested API and solver wheel to PyPI.
 
 Before the first PyPI release, configure a [Trusted Publisher](https://pypi.org/manage/account/publishing/)

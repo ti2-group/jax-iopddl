@@ -812,6 +812,7 @@ static std::atomic<int> best_pid = -1;
 static std::atomic<int64_t> *shared_best_cost = nullptr;
 static __int128_t previous_best_solution_cost = std::numeric_limits<__int128_t>::max();
 static std::mutex trace_mutex;
+static bool trace_greedy = false;
 static std::string active_method = "node";
 
 struct WCSP_result;
@@ -1027,6 +1028,15 @@ bool robust_read(int fd, void *buffer, size_t bytesToRead) {
   return true;
 }
 
+// Forked workers send the measurement with the final solution. Only the
+// parent prints it, under the same lock as the incumbent and worker traces.
+struct GreedyTrace {
+  Int128Split before{};
+  double solver_seconds = 0;
+  double greedy_seconds = 0;
+  double elapsed = -1;  // No refinement for invalid or exact results.
+};
+
 struct WCSP_result {
   int broken = -1;
   Greedy_Result gr;
@@ -1039,8 +1049,11 @@ struct WCSP_result {
   int base_solver_budget = -1;
   int quorum_released = 0;
   int continued_slices = 0;
+  GreedyTrace refinement{};
 
   [[nodiscard]] bool serialize(int fd) const {
+    if (trace_greedy && !robust_write(fd, &refinement, sizeof(refinement)))
+      return false;
     if (!robust_write(fd, &broken, sizeof(broken)))
       return false;
     if (!robust_write(fd, &exact_fallback, sizeof(exact_fallback)))
@@ -1079,6 +1092,8 @@ struct WCSP_result {
 
   static WCSP_result deserialize(int fd) {
     WCSP_result result;
+    if (trace_greedy && !robust_read(fd, &result.refinement, sizeof(result.refinement)))
+      throw std::runtime_error("Failed to read greedy trace");
     if (!robust_read(fd, &result.broken, sizeof(result.broken))) {
       throw std::runtime_error("Failed to read 'broken'");
     }
@@ -1154,6 +1169,17 @@ void trace_result(const std::string &method, int worker, int iteration, const Pr
     if (incumbent_valid) incumbent = static_cast<long double>(best_solution.eval_result.cost);
   }
   std::lock_guard<std::mutex> lock(trace_mutex);
+  const auto &pass = result.refinement;
+  if (pass.elapsed >= 0) {
+    // Match the ablation log format and keep the integer costs exact.
+    std::ostringstream line;
+    line << std::fixed << std::setprecision(9)
+         << "# Solver time:" << pass.solver_seconds << ", Greedy time: " << pass.greedy_seconds
+         << ", before greedy: " << combineInt128(pass.before.hi, pass.before.lo)
+         << ", after greedy: " << result.gr.eval_result.cost
+         << " in iteration: " << iteration << " after: " << pass.elapsed << " s";
+    std::cout << line.str() << std::endl;
+  }
   const double toulbar_absolute_gap =
       result.toulbar_primal_bound >= 0.0 && result.toulbar_dual_bound >= 0.0
           ? std::max(0.0, result.toulbar_primal_bound - result.toulbar_dual_bound) : -1.0;
@@ -1765,7 +1791,9 @@ WCSP_result deep_greedy_wcsp(const Problem &problem, const Greedy_Result &min_us
       signal(SIGVTALRM, continuous_time_out);
   }
 #endif
+  const double solver_start = trace_greedy ? omp_get_wtime() : 0;
   const bool solver_has_solution = solver->solve();
+  const double solver_seconds = trace_greedy ? omp_get_wtime() - solver_start : 0;
   const bool search_complete = !ToulBar2::limited;
 #ifndef __WIN32__
   timerStop();
@@ -1810,10 +1838,18 @@ WCSP_result deep_greedy_wcsp(const Problem &problem, const Greedy_Result &min_us
   }
   delete solver;
   const double cfn_seconds = omp_get_wtime() - cfn_start;
+  GreedyTrace pass;
   if (broken == 0) {
+    const auto before = mrs.eval_result.cost;
+    const double start = trace_greedy ? omp_get_wtime() : 0;
     mrs = run_greedy(problem, mrs, option_helper, 1, 1, prng.rand_int(0, 1000000000));
+    if (trace_greedy) {
+      const double finish = omp_get_wtime();
+      pass = {splitInt128(before), solver_seconds, finish - start, finish - tic_global};
+    }
   }
   WCSP_result result{broken, mrs};
+  result.refinement = pass;
   result.cfn_seconds = cfn_seconds;
   result.dual_bound = raw_dual_bound;
   result.toulbar_primal_bound = raw_primal_bound;
@@ -2880,6 +2916,7 @@ struct CmdOptions {
   int solver_timeout_start = 12;
   //  int numForks = int(PHYSICAL_CORE_COUNT);
   int numForks = 8;
+  bool greedy_trace = false;
   bool silent = false;
   bool help = false;
 };
@@ -2906,6 +2943,7 @@ void printHelp(const char *progName) {
             << "  -j <numForks>          Set the number of forks for parallelism (default: 8)\n"
             << "  -m, --method <name>    Optimizer: node or bundle (default: node)\n"
             << "  -w <nodes|global>      Penalty tuning for the node optimizer (default: nodes)\n"
+            << "  --trace-greedy         Log exact before/after costs and times for feasible greedy passes\n"
             << "  -q                     Quiet mode (do not print node strategies)\n"
             << "  \n"
             << "Usage Examples:\n"
@@ -2925,6 +2963,8 @@ CmdOptions parseCommandLine(int argc, char *argv[]) {
     } else if (arg == "--solution-out") {
       if (++i >= argc) throw std::invalid_argument("Missing --solution-out path");
       solution_output_path = argv[i];
+    } else if (arg == "--trace-greedy") {
+      opts.greedy_trace = true;
     } else if (arg == "-q") {
       opts.silent = true;
     } else if (arg == "-s" || arg == "-t" || arg == "-j" || arg == "-w" || arg == "-m" || arg == "--method") {
@@ -3009,6 +3049,7 @@ int main(int argc, char *argv[]) {
     exit(1);
   }
   bool is_print_vector = !options.silent;
+  trace_greedy = options.greedy_trace;
   active_method = options.weights == "global" ? "global" : options.method;
   if (!options.weights.empty()) {
     std::cout << "# Weight tuner option set to: " << options.weights << std::endl;

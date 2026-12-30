@@ -45,8 +45,9 @@ class Solver(build_scripts):
                 ["cmake", "--build", "build", "--target", "iopddl", "-j4"], check=True
             )
             solver = "build/iopddl"
-        if "-w <nodes|global>" not in subprocess.check_output([solver, "-h"], text=True):
-            raise RuntimeError("The static solver lacks the global penalty ablation")
+        help_text = subprocess.check_output([solver, "-h"], text=True)
+        if "-w <nodes|global>" not in help_text or "--trace-greedy" not in help_text:
+            raise RuntimeError("The static solver lacks the penalty or greedy ablation controls")
         shutil.copy(solver, Path(self.build_dir) / "iopddl")
 
         with TemporaryDirectory() as temp:
