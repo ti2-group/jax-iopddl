@@ -1,4 +1,6 @@
-include main.cpp CMakeLists.txt LICENSE.md
+include example.json main.cpp CMakeLists.txt LICENSE.md
 graft toulbar
 graft sysinfo
 graft tests
+graft integrations/modern_jax
+graft integrations/contest

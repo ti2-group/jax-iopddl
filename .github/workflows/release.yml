@@ -80,12 +80,16 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Build, test and tag the static solver wheel for PyPI
+      - name: Build and verify the combined CPU solver wheel
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DIOPDDL_STATIC_SOLVER=ON
           cmake --build build -j 4
           ctest --test-dir build --output-on-failure
-          python -m pip install wheel twine
+          python -m pip install wheel twine auditwheel
+          curl --retry 3 -fsSL https://github.com/bazelbuild/bazel/releases/download/7.4.1/bazel-7.4.1-linux-x86_64 -o "$RUNNER_TEMP/bazel"
+          echo "c97f02133adce63f0c28678ac1f21d65fa8255c80429b588aeeba8a1fac6202b  $RUNNER_TEMP/bazel" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bazel"
+          export BAZEL_PATH="$RUNNER_TEMP/bazel" BUILD_JOBS=4
           python -m pip wheel --no-deps . -w dist
           unzip -p dist/jax_iopddl-*.whl '*/scripts/iopddl' > wheel-solver
           cmp build/iopddl wheel-solver
@@ -94,8 +98,10 @@ jobs:
             cat elf.txt
             exit 1
           fi
-          # The packaged solver is statically linked and has no shared library dependencies.
-          python -m wheel tags --remove --platform-tag manylinux_2_28_x86_64 dist/jax_iopddl-*-linux_x86_64.whl
+          # Check the combined wheel's actual ABI before assigning a platform tag.
+          auditwheel repair --only-plat --plat manylinux_2_28_x86_64 -w repaired dist/*.whl
+          mv dist original-dist
+          mv repaired dist
           python -m twine check --strict dist/*.whl
       - uses: actions/upload-artifact@v6
         with:
@@ -144,6 +150,7 @@ jobs:
           smoke/bin/python -m pip install dist/*.whl
           JAX_PLATFORMS=cpu smoke/bin/python -c 'import jax; print(jax.__version__, jax.devices())'
           export PATH="$PWD/smoke/bin:$PATH" JAX_PLATFORMS=cpu
+          python source/tests/test_contest.py
           python source/tests/test_api.py
           python source/tests/test_crosscuts.py "$PWD/smoke/bin/iopddl"
           jax-iopddl-crosscuts --help
