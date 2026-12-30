@@ -1,7 +1,7 @@
 # JAX IOPDDL
 
 Patched JAX and OpenXLA wheels with the IOPDDL automatic sharding solver.
-[Download the preview bundles](https://github.com/ti2-group/jax-iopddl/releases/tag/v0.1.0-rc.5).
+[Download the preview bundles](https://github.com/ti2-group/jax-iopddl/releases/tag/v0.1.0-rc.10).
 
 ## CPU contest experiments
 
@@ -53,7 +53,7 @@ Hardware support for individual kernels and data types varies.
 ```bash
 set -e
 cuda=12  # or 13
-base=https://github.com/ti2-group/jax-iopddl/releases/download/v0.1.0-rc.5
+base=https://github.com/ti2-group/jax-iopddl/releases/download/v0.1.0-rc.10
 bundle=jax-iopddl-cuda${cuda}-cp312-linux-x86_64
 curl -fLSs "$base/$bundle.tar.gz" -o "$bundle.tar.gz"
 curl -fLSs "$base/SHA256SUMS" -o SHA256SUMS
@@ -72,7 +72,7 @@ python -c 'import jax; print(jax.devices("gpu"))'
 For versions published on PyPI, download and verify the matching CUDA bundle
 as above. From the extracted directory, pass the four patched JAX wheels to
 pip and request the matching PyPI package version. Set `version` to the
-package version for that release, such as `0.1.0rc6` for `v0.1.0-rc.6`.
+package version for that release, such as `0.1.0rc10` for `v0.1.0-rc.10`.
 
 ```bash
 python -m pip install "jax-iopddl==$version" ./jax-*.whl ./jaxlib-*.whl \
@@ -198,8 +198,8 @@ with a warning for absolute prediction error above 25% of the median.
 ## Releases
 
 Set the version in `pyproject.toml`, then tag the release commit with the
-matching `v` tag and push the tag. For example, use `v0.1.0-rc.6` for
-`0.1.0rc6`. The workflow builds and tests both CUDA bundles, publishes them
+matching `v` tag and push the tag. For example, use `v0.1.0-rc.10` for
+`0.1.0rc10`. The workflow builds and tests both CUDA bundles, publishes them
 to GitHub Releases, then publishes the tested API and solver wheel to PyPI.
 
 Before the first PyPI release, configure a [Trusted Publisher](https://pypi.org/manage/account/publishing/)

@@ -82,26 +82,36 @@ jobs:
           python-version: '3.12'
       - name: Build and verify the combined CPU solver wheel
         run: |
+          # The two command-line programs are built once on the runner.
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DIOPDDL_STATIC_SOLVER=ON
           cmake --build build -j 4
           ctest --test-dir build --output-on-failure
-          python -m pip install wheel twine auditwheel
-          curl --retry 3 -fsSL https://github.com/bazelbuild/bazel/releases/download/7.4.1/bazel-7.4.1-linux-x86_64 -o "$RUNNER_TEMP/bazel"
-          echo "c97f02133adce63f0c28678ac1f21d65fa8255c80429b588aeeba8a1fac6202b  $RUNNER_TEMP/bazel" | sha256sum -c -
-          chmod +x "$RUNNER_TEMP/bazel"
-          export BAZEL_PATH="$RUNNER_TEMP/bazel" BUILD_JOBS=4
-          python -m pip wheel --no-deps . -w dist
-          unzip -p dist/jax_iopddl-*.whl '*/scripts/iopddl' > wheel-solver
-          cmp build/iopddl wheel-solver
-          readelf --wide --program-headers --dynamic wheel-solver > elf.txt
+          readelf --wide --program-headers --dynamic build/iopddl > elf.txt
           if grep -Eq 'INTERP|NEEDED' elf.txt; then
             cat elf.txt
             exit 1
           fi
-          # Check the combined wheel's actual ABI before assigning a platform tag.
-          auditwheel repair --only-plat --plat manylinux_2_28_x86_64 -w repaired dist/*.whl
-          mv dist original-dist
-          mv repaired dist
+          python -m pip install -r requirements-tools.txt twine
+          curl --retry 3 -fsSL https://github.com/bazelbuild/bazel/releases/download/7.4.1/bazel-7.4.1-linux-x86_64 -o "$RUNNER_TEMP/bazel"
+          echo "c97f02133adce63f0c28678ac1f21d65fa8255c80429b588aeeba8a1fac6202b  $RUNNER_TEMP/bazel" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bazel"
+          bash integrations/contest/prepare.sh "$RUNNER_TEMP/contest"
+          BUILD_JOBS=4 bash integrations/contest/build.sh "$RUNNER_TEMP/contest" "$RUNNER_TEMP/bazel"
+          cp "$RUNNER_TEMP/contest/jax-iopddl-contest" build/
+
+          # Compile _toulbar against glibc 2.28. auditwheel cannot lower
+          # the symbol versions of an extension built against Ubuntu's libc.
+          docker run --rm -v "$PWD:/src" -w /src \
+            -e IOPDDL_STATIC_BINARY=/src/build/iopddl \
+            -e IOPDDL_CONTEST_BINARY=/src/build/jax-iopddl-contest \
+            quay.io/pypa/manylinux_2_28_x86_64 bash -ec '
+              /opt/python/cp312-cp312/bin/python -m pip wheel --no-deps . -w /tmp/wheels
+              auditwheel repair --only-plat --plat manylinux_2_28_x86_64 -w dist /tmp/wheels/*.whl
+            '
+          for binary in iopddl jax-iopddl-contest; do
+            unzip -p dist/jax_iopddl-*.whl "*/scripts/$binary" > wheel-solver
+            cmp "build/$binary" wheel-solver
+          done
           python -m twine check --strict dist/*.whl
       - uses: actions/upload-artifact@v6
         with:
