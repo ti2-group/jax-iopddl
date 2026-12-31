@@ -1155,6 +1155,28 @@ void HandlerBase::AppendNewStrategy(const std::string& name,
     strategy_compute_cost = calibrated_compute_override.value_or(
         EstimateDotOrConvComputeCost(ins_, hlo_cost_analysis_, output_spec,
                                      input_specs, communication_cost));
+    // A partitioned contracting dimension and a partitioned output
+    // dimension on the same matrix can lead to extra weight traffic and
+    // duplicated GEMM work after propagation. Use an optional measured
+    // marginal cost per local RHS byte. The bridge strategy already carries
+    // the cost of the selected native candidate. Charge execution counts
+    // later, exactly once, with the other strategy costs.
+    if (!calibrated_compute_override.has_value() &&
+        ins_->opcode() == HloOpcode::kDot && input_specs.size() == 2 &&
+        ins_->operand(0)->shape().dimensions().size() >= 2 &&
+        ins_->operand(1)->shape().dimensions().size() == 2 &&
+        ins_->operand(1)->shape().element_type() == BF16 &&
+        ins_->dot_dimension_numbers().rhs_batch_dimensions_size() == 0 &&
+        ins_->dot_dimension_numbers().rhs_contracting_dimensions_size() == 1 &&
+        input_specs[1].IsTiled() && input_specs[1].TiledDataRank() == 2 &&
+        input_specs[1].dimension(0) > 1 && input_specs[1].dimension(1) > 1) {
+      if (auto price = PositiveEnvironmentDouble(
+              "XLA_AUTO_SHARDING_SPLIT_KN_RHS_NS_PER_BYTE")) {
+        strategy_compute_cost +=
+            *price * ByteSizeOfShapeWithSharding(ins_->operand(1)->shape(),
+                                                  input_specs[1]);
+      }
+    }
     const double safety =
         std::max(1.0, PositiveEnvironmentDouble(
                           "XLA_AUTO_SHARDING_MATERIALIZATION_SAFETY_FACTOR")
