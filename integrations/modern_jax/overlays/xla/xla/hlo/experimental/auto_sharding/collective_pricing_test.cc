@@ -156,6 +156,30 @@ TEST_F(Pricing, PartialTileSplittingAnAxis) {
   EXPECT_EQ(env.ReshardingCost(shape, partial, src), 0);
 }
 
+TEST_F(Pricing, PartialReplicationChangesBeforeExchange) {
+  auto env = Make();
+  auto shape = ShapeUtil::MakeShape(BF16, {36864, 4608});
+  auto src = HloSharding::PartialTile(
+      TileAssignment({1, 4, 2}, {2, 4}, {1, 0}));
+  auto dst = HloSharding::PartialTile(TileAssignment({2, 1, 4}));
+  // Without route pricing the model thinks gathering all four local
+  // shards, then slicing on the host axis, is the lowered program.
+  unsetenv("XLA_AUTO_SHARDING_PRICE_PARTIAL_ROUTES");
+  const auto old_cost = env.ReshardingCost(shape, src, dst);
+  EXPECT_EQ(old_cost, env.AllGatherCost(84934656, 1));
+
+  setenv("XLA_AUTO_SHARDING_PRICE_PARTIAL_ROUTES", "1", 1);
+  // A pair gather widens the shard. The following gather-created operand
+  // is exchanged over local pairs, then permuted across hosts. A scaled
+  // local gather cannot account for this device permutation.
+  const double widened = 169869312;
+  EXPECT_GE(env.ReshardingCost(shape, src, dst),
+            env.GroupCost(Op::kGather, widened / 2, {1}, 2) +
+                env.GroupCost(Op::kAllToAll, widened, {1}, 2) +
+                env.CollectivePermuteCost(widened, {{2, 4}, {4, 2}}));
+  unsetenv("XLA_AUTO_SHARDING_PRICE_PARTIAL_ROUTES");
+}
+
 TEST_F(Pricing, TrueOneDimensionalMesh) {
   mesh.Reshape({8});
   ClusterEnvironment env(mesh, mesh, {10.}, {1.}, profile, options);

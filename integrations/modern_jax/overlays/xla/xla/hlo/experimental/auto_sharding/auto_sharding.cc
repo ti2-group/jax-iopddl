@@ -2018,6 +2018,114 @@ std::unique_ptr<StrategyGroup> CreateReshapeStrategies(
   return strategy_group;
 }
 
+
+// ReshardTensor inserts a same-shape replicated reshape on a dot input.
+// StableHLO's HLO-import canonicalizer removes that no-op and merges its
+// sharding attribute into the original reshape. For a single-use reshape,
+// choosing its replicated strategy explicitly produces the same lowering.
+// This charges full replication from its source in the partitioner's
+// gather order, and accounts for the materialized replicated intermediate.
+void PriceReplicatedDotReshapeChains(
+    const HloInstructionSequence& sequence,
+    const absl::flat_hash_set<const HloInstruction*>& instructions_to_shard,
+    const StrategyMap& strategy_map, const StrategyGroups& strategy_groups,
+    const AliasSet& alias_set, int64_t memory_budget) {
+  absl::flat_hash_set<NodeIdx> protected_nodes;
+  for (const auto& [left, right] : alias_set) {
+    protected_nodes.insert(left);
+    protected_nodes.insert(right);
+  }
+  for (const StrategyGroup* group : strategy_groups) {
+    if (group->following != nullptr) {
+      protected_nodes.insert(group->following->node_idx);
+    }
+  }
+
+  auto non_unit_dims = [](const Shape& shape) {
+    std::vector<int64_t> dims;
+    for (int64_t dim : shape.dimensions()) {
+      if (dim != 1) dims.push_back(dim);
+    }
+    return dims;
+  };
+
+  int64_t canonicalized_strategies = 0;
+  for (const HloInstruction* reshape : sequence.instructions()) {
+    if (reshape->opcode() != HloOpcode::kReshape ||
+        reshape->user_count() != 1 ||
+        !reshape->control_predecessors().empty() ||
+        !reshape->control_successors().empty() || reshape->has_sharding() ||
+        !instructions_to_shard.contains(reshape)) {
+      continue;
+    }
+    const HloInstruction* dot = reshape->users().front();
+    if (dot->opcode() != HloOpcode::kDot || dot->operand(0) == dot->operand(1) ||
+        !instructions_to_shard.contains(dot)) {
+      continue;
+    }
+    const Shape& source = reshape->operand(0)->shape();
+    const Shape& result = reshape->shape();
+    if (!source.IsArray() || !result.IsArray() || source.is_dynamic() ||
+        result.is_dynamic() ||
+        source.dimensions().size() == result.dimensions().size() ||
+        non_unit_dims(source) != non_unit_dims(result)) {
+      continue;
+    }
+
+    const StrategyGroup& reshape_group = *strategy_map.at(reshape);
+    StrategyGroup& dot_group = *strategy_map.at(dot);
+    if (reshape_group.is_tuple || dot_group.is_tuple ||
+        reshape_group.following != nullptr || dot_group.following != nullptr ||
+        protected_nodes.contains(reshape_group.node_idx)) {
+      continue;
+    }
+
+    const auto& reshape_strategies = reshape_group.GetStrategies();
+    bool has_replicated_strategy = false;
+    bool unique_replicated_strategy = true;
+    for (size_t i = 0; i < reshape_strategies.size(); ++i) {
+      const auto& strategy = reshape_strategies[i];
+      if (!strategy.output_sharding.IsReplicated()) continue;
+      unique_replicated_strategy &= !has_replicated_strategy;
+      const auto& input = reshape_group.GetInputShardingsForStrategy(i);
+      if (input.shardings.size() != 1 || !input.shardings[0].has_value() ||
+          !input.shardings[0]->IsReplicated() ||
+          (memory_budget > 0 && strategy.memory_cost > memory_budget)) {
+        unique_replicated_strategy = false;
+      }
+      has_replicated_strategy = true;
+    }
+    if (!has_replicated_strategy || !unique_replicated_strategy) continue;
+
+    const size_t operand = dot->operand(0) == reshape ? 0 : 1;
+    for (size_t i = 0; i < dot_group.GetStrategies().size(); ++i) {
+      const auto& input = dot_group.GetInputShardingsForStrategy(i);
+      if (input.shardings.size() <= operand ||
+          !input.shardings[operand].has_value() ||
+          !input.shardings[operand]->IsReplicated() ||
+          absl::StrContains(input.name, "allreduce")) {
+        // The dot-operand reshard may be bypassed for these all-reduce
+        // strategies. Other tiled reshardings can require shape-changing
+        // intermediates, so the no-op reshape argument does not apply.
+        continue;
+      }
+      auto& costs = dot_group.GetStrategy(i).communication_resharding_costs;
+      if (costs.size() <= operand ||
+          costs[operand].size() != reshape_strategies.size()) {
+        continue;
+      }
+      for (size_t j = 0; j < reshape_strategies.size(); ++j) {
+        if (!reshape_strategies[j].output_sharding.IsReplicated()) {
+          costs[operand][j] = kInfinityCost;
+        }
+      }
+      ++canonicalized_strategies;
+    }
+  }
+  LOG(INFO) << "Canonicalized replicated dot reshape strategies: "
+            << canonicalized_strategies;
+}
+
 absl::StatusOr<AutoShardingSolverOutput>
 CreateAutoShardingSolverRequestAndCallSolver(
     const HloModule& hlo_module, const HloLiveRange& hlo_live_range,
@@ -2649,6 +2757,10 @@ absl::Status InsertReshardReshapes(
   ReshardingCache resharding_cache_entity;
   ReshardingCache* resharding_cache = &resharding_cache_entity;
 
+  const bool preserve_contraction_operands =
+      NonnegativeEnvironmentDouble(
+          "XLA_AUTO_SHARDING_PIN_CONTRACTION_INPUTS", 0.0) > 0;
+
   for (HloInstruction* inst : instructions) {
     if (!instructions_to_shard.contains(inst) ||
         spmd::IsSPMDShardToFullShapeCustomCall(inst)) {
@@ -2698,13 +2810,19 @@ absl::Status InsertReshardReshapes(
 
       const InputShardings& input_shardings =
           GetInputShardings(inst, strategy_map, cost_graph, s_val);
+      const bool pin_dot =
+          preserve_contraction_operands && inst->opcode() == HloOpcode::kDot &&
+          absl::StrContains(input_shardings.name, "|allreduce") &&
+          input_shardings.shardings.size() == 2 &&
+          input_shardings.shardings[0].has_value() &&
+          input_shardings.shardings[1].has_value();
       // Duplicating a dot can be a valid alternative lowering when its
       // contracting operands are replicated.  Do not apply that alternative
       // to convolutions: an input-channel convolution strategy represents a
       // local convolution followed by all-reduce, and duplicating the full
       // convolution changes both its runtime and cuDNN workspace relative to
       // the strategy selected by the solver.
-      if (inst->opcode() == HloOpcode::kDot &&
+      if (!pin_dot && inst->opcode() == HloOpcode::kDot &&
           absl::StrContains(input_shardings.name, "allreduce") &&
           std::any_of(lhs_con_dims.begin(), lhs_con_dims.end(),
                       [&lhs_tensor_dim_to_mesh_dim](int64_t dim) {
@@ -2731,6 +2849,23 @@ absl::Status InsertReshardReshapes(
           TF_RETURN_IF_ERROR(FixMixedMeshShapeResharding(
               inst, 1, *input_shardings.shardings[1], device_mesh,
               resharding_cache));
+        }
+      }
+
+      if (pin_dot) {
+        for (int operand_number : {0, 1}) {
+          const HloSharding& required =
+              *input_shardings.shardings[operand_number];
+          HloInstruction* operand = inst->mutable_operand(operand_number);
+          // Identity reshapes can fold during HLO-to-StableHLO import.
+          // Shardy recognizes this use-specific sharding constraint and
+          // preserves the operand layout the solver priced.
+          HloInstruction* constraint = inst->parent()->AddInstruction(
+              HloInstruction::CreateCustomCall(operand->shape(), {operand},
+                                               "Sharding"));
+          constraint->set_sharding(required);
+          TF_RETURN_IF_ERROR(
+              inst->ReplaceOperandWith(operand_number, constraint));
         }
       }
     }
@@ -4336,6 +4471,17 @@ absl::StatusOr<bool> AutoShardingImplementation::RunAutoSharding(
     LOG(INFO) << "Propagation-compatible candidate graph removed "
               << propagation_followers_removed
               << " invalid follower simplifications";
+    if (spmd::NonnegativeEnvironmentDouble(
+            "XLA_AUTO_SHARDING_PRICE_RESHAPE_CHAINS", 0.0) > 0.0 &&
+        !option_.replace_sharding_with_copy &&
+        !option_.insert_resharding_reshapes_for_non_dot_ops &&
+        !option_.prefer_reduce_scatter &&
+        absl::c_count_if(cluster_env.device_mesh_.dimensions(),
+                         [](int64_t width) { return width > 1; }) > 1) {
+      spmd::PriceReplicatedDotReshapeChains(
+          sequence, instructions_to_shard, strategy_map, strategy_groups,
+          alias_set, option_.memory_budget_per_device);
+    }
     XLA_VLOG_LINES(8, PrintStrategyMap(strategy_map, sequence));
 
     // ----- Build cost graph and merge unimportant nodes -----

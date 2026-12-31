@@ -35,6 +35,7 @@ limitations under the License.
 #include "xla/hlo/experimental/auto_sharding/auto_sharding_strategy.h"
 #include "xla/hlo/experimental/auto_sharding/auto_sharding_util.h"
 #include "xla/hlo/ir/hlo_sharding.h"
+#include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/service/spmd/spmd_partitioner_util.h"
 #include "xla/shape.h"
 
@@ -388,14 +389,9 @@ double ClusterEnvironment::AllToAllCost(double num_bytes, int mesh_dim) const {
   return AllToAllCostUtil(num_bytes, mesh_dim, num_devices);
 }
 
-double ClusterEnvironment::ReshardingCostMixedMeshShape(
+std::optional<double> ClusterEnvironment::DirectPartialReplicationCost(
     const Shape& shape, const HloSharding& src_sharding,
     const HloSharding& dst_sharding) const {
-  if (src_sharding == dst_sharding || src_sharding.IsReplicated()) return 0;
-  if (dst_sharding.IsReplicated())
-    return OverestimateReplicationCost(shape, src_sharding, device_mesh_);
-  if (!src_sharding.IsTiled() || !dst_sharding.IsTiled())
-    return OverestimateReplicationCost(shape, src_sharding, device_mesh_);
   // Match GSPMD's slice/gather through a compatible device ordering.
   // The replication suffix can split a physical mesh axis (e.g. 8 -> 4x2).
   if (src_sharding.HasPartialReplication()) {
@@ -428,6 +424,129 @@ double ClusterEnvironment::ReshardingCostMixedMeshShape(
         bytes *= width;
       }
       return cost;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<double> ClusterEnvironment::ComplexPartialReplicationCost(
+    const Shape& shape, const HloSharding& src, const HloSharding& dst) const {
+  if (!src.IsTiled() || !dst.IsTiled() || !dst.ReplicateOnLastTileDim() ||
+      src.UseNamedShardingLeaf() || dst.UseNamedShardingLeaf() ||
+      (src.HasPartialReplication() && !src.ReplicateOnLastTileDim()) ||
+      src.TiledDataRank() != dst.TiledDataRank() ||
+      src.TiledDataRank() != shape.dimensions().size()) {
+    return std::nullopt;
+  }
+
+  // This prices one explicitly recognized two-stage route. The stages must
+  // each have a direct lowering. In particular, do not recursively apply
+  // this helper or guess a route for a padded/halo exchange.
+  for (int64_t dim = 0; dim < src.TiledDataRank(); ++dim) {
+    if (shape.dimensions(dim) % src.dimension(dim) != 0 ||
+        shape.dimensions(dim) % dst.dimension(dim) != 0) {
+      return std::nullopt;
+    }
+  }
+  const int64_t in_replicas = src.ReplicationFactor();
+  const int64_t out_replicas = dst.ReplicationFactor();
+  if (in_replicas == out_replicas) return std::nullopt;
+
+  auto direct = [&](const HloSharding& from,
+                    const HloSharding& to) -> std::optional<double> {
+    if (from == to) return 0.0;
+    if (CanReshardWithCollectivePermute(from, to) ||
+        GetReshardAllToAllSourceTargetDims(from, to).has_value()) {
+      return TryCollectivePermuteForResharding(shape, from, to);
+    }
+    return DirectPartialReplicationCost(shape, from, to);
+  };
+  auto price_via = [&](const HloSharding& intermediate)
+      -> std::optional<double> {
+    for (int64_t dim = 0; dim < src.TiledDataRank(); ++dim) {
+      if (shape.dimensions(dim) % intermediate.dimension(dim) != 0) {
+        return std::nullopt;
+      }
+    }
+    auto first = direct(src, intermediate);
+    if (!first) return std::nullopt;
+    auto second = direct(intermediate, dst);
+    if (!second) return std::nullopt;
+    return *first + *second;
+  };
+
+  // The partitioner first tries replicating an entire source dimension.
+  // This transposes the promoted tile into the replication suffix, which
+  // differs from simply folding it into the suffix with a reshape.
+  if (out_replicas > in_replicas && out_replicas % in_replicas == 0) {
+    for (int64_t dim = 0; dim < src.TiledDataRank(); ++dim) {
+      if (src.dimension(dim) == out_replicas / in_replicas) {
+        return price_via(
+            hlo_sharding_util::PartiallyReplicateTiledShardingOnDims(src, {dim}));
+      }
+    }
+  }
+
+  // Match the replication-factor cases in TryComplexReshardHandling.
+  // Increasing replication gathers a trailing factor before exchanging the
+  // remaining tiles. The exchange may need a final device permutation,
+  // and both later stages see the widened local buffer.
+  if (out_replicas > in_replicas && out_replicas % in_replicas == 0) {
+    const int64_t factor = out_replicas / in_replicas;
+    for (int64_t dim = 0; dim < src.TiledDataRank(); ++dim) {
+      if (src.dimension(dim) <= dst.dimension(dim) ||
+          src.dimension(dim) % factor != 0) {
+        continue;
+      }
+      std::vector<int64_t> dims(src.dimensions().begin(),
+                                src.dimensions().end());
+      dims[dim] /= factor;
+      if (src.ReplicateOnLastTileDim()) {
+        dims.back() *= factor;
+      } else {
+        dims.push_back(factor);
+      }
+      auto intermediate = HloSharding::PartialTile(
+          src.tile_assignment().Reshape(dims));
+      if (auto cost = price_via(intermediate)) return cost;
+    }
+  } else if (in_replicas > out_replicas &&
+             in_replicas % out_replicas == 0) {
+    const int64_t factor = in_replicas / out_replicas;
+    for (int64_t dim = 0; dim < src.TiledDataRank(); ++dim) {
+      if (dst.dimension(dim) < src.dimension(dim) * factor ||
+          dst.dimension(dim) % (src.dimension(dim) * factor) != 0) {
+        continue;
+      }
+      std::vector<int64_t> dims(src.dimensions().begin(),
+                                src.dimensions().end());
+      dims[dim] *= factor;
+      dims.back() /= factor;
+      auto intermediate = HloSharding::PartialTile(
+          src.tile_assignment().Reshape(dims));
+      if (auto cost = price_via(intermediate)) return cost;
+    }
+  }
+  return std::nullopt;
+}
+
+double ClusterEnvironment::ReshardingCostMixedMeshShape(
+    const Shape& shape, const HloSharding& src_sharding,
+    const HloSharding& dst_sharding) const {
+  if (src_sharding == dst_sharding || src_sharding.IsReplicated()) return 0;
+  if (dst_sharding.IsReplicated())
+    return OverestimateReplicationCost(shape, src_sharding, device_mesh_);
+  if (!src_sharding.IsTiled() || !dst_sharding.IsTiled())
+    return OverestimateReplicationCost(shape, src_sharding, device_mesh_);
+  if (auto direct = DirectPartialReplicationCost(shape, src_sharding,
+                                                   dst_sharding)) {
+    return *direct;
+  }
+  if (NonnegativeEnvironmentDouble("XLA_AUTO_SHARDING_PRICE_PARTIAL_ROUTES",
+                                   0.0) > 0) {
+    if (auto route = ComplexPartialReplicationCost(shape, src_sharding,
+                                                    dst_sharding)) {
+      return *route;
     }
   }
   absl::StatusOr<std::vector<absl::btree_set<int64_t>>>

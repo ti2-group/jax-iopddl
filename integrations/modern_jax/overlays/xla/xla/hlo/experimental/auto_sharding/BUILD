@@ -299,6 +299,7 @@ cc_library(
         ":profiling_result",
         "//xla:shape_util",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/utils:hlo_sharding_util",
         "//xla/service/spmd:spmd_partitioner",
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_map",

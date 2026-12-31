@@ -306,3 +306,27 @@ A missing offset in an older export is represented by `None` and the
 reported value then uses the raw score. Measured execution time comes from
 benchmark samples or replay timings. Reporting does not apply any
 post-compilation corrections to the objective.
+
+### Optional layout pricing for Volta
+
+The layout-cost branch adds three explicit settings for calibrated models.
+They are disabled unless set to 1 in the model's `compiler_prices`. Keep the
+same compiler build and model for export and replay. Changing either can
+change graph hashes and requires a fresh export. Never edit a stored digest
+to force replay.
+
+| Setting | Effect |
+|---|---|
+| `XLA_AUTO_SHARDING_PRICE_RESHAPE_CHAINS` | On a multi-axis Shardy mesh, price the materialized replicated form of eligible single-use dimension-only reshapes feeding a replicated dot operand. This models the gather order after the no-op reshard folds. |
+| `XLA_AUTO_SHARDING_PRICE_PARTIAL_ROUTES` | When a direct reshard is unavailable, recognize divisible two-stage changes in partial replication. Price the intermediate gather, exchange and final permutation on their actual participants. Unsupported patterns retain the existing fallback. |
+| `XLA_AUTO_SHARDING_PIN_CONTRACTION_INPUTS` | Experimental execution setting. Preserve selected dot input layouts on all-reduce strategies through the HLO-to-Shardy handoff using explicit sharding constraints. This can change generated collectives, memory use, numerical reductions and runtime. It is independent of the two graph pricing options. |
+
+The reshape option preserves the one-dimensional strategies and original
+node indices. It forbids inconsistent pairs using the existing edge
+constraints. It skips externally annotated, aliased or shared reshapes,
+all-reduce inputs and reshapes without a feasible replicated option.
+With a calibrated 2 × 4 V100 model, run
+`python tests/check_reshape_chain.py /path/to/inference-8.json` to check the
+single-use and shared-use cases on the offline backend. The collective
+pricing regression tests include a BF16 weight reshard with a change in
+replication factor that requires a final cross-host permutation.

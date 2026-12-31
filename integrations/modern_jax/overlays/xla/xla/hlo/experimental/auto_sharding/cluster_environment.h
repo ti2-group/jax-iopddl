@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -226,6 +227,12 @@ class ClusterEnvironment {
   std::vector<std::vector<std::vector<int64_t>>> cached_replica_groups_;
 
  private:
+  std::optional<double> DirectPartialReplicationCost(
+      const Shape& shape, const HloSharding& src,
+      const HloSharding& dst) const;
+  std::optional<double> ComplexPartialReplicationCost(
+      const Shape& shape, const HloSharding& src,
+      const HloSharding& dst) const;
   std::vector<int64_t> ParticipantAxes(const TileAssignment& tiles,
                                        absl::Span<const int64_t> dims) const;
   double AllToAllCostUtil(double num_bytes, int mesh_dim,
