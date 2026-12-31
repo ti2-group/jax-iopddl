@@ -1206,6 +1206,9 @@ GetTensorDimToMeshDimMixedMeshSharding(int64_t tensor_shape_rank,
       mesh_axes_for_this_tensor_dim.insert(axes[mesh_axis_idx]);
       mesh_axis_idx++;
     } while (product < sharding.dimension(i));
+    if (product != sharding.dimension(i)) {
+      return absl::InvalidArgumentError("Tile splits a physical mesh axis");
+    }
     CHECK(!mesh_axes_for_this_tensor_dim.empty());
     tensor_dim_to_mesh_axis_mapping.push_back(mesh_axes_for_this_tensor_dim);
   }

@@ -41,6 +41,17 @@ class SolverResult:
     elapsed: float | None
     time_to_best: float | None
     proven_optimal: bool
+    objective_offset: int | None = None
+
+    @property
+    def reported_objective(self):
+        """Solver score with the graph-wide normalization constant removed."""
+        return self.objective - (self.objective_offset or 0)
+
+
+def _objective_offset(directory):
+    path = directory / "objective-offset"
+    return int(path.read_text()) if path.is_file() else None
 
 
 @dataclass(frozen=True)
@@ -76,7 +87,7 @@ class Plan:
 
     @property
     def predicted_time(self):
-        return self.solver.objective / 1e9
+        return self.solver.reported_objective / 1e9
 
     @property
     def input_shardings(self):
@@ -88,7 +99,7 @@ class Plan:
 
     def summary(self):
         return (
-            f"{self.solver.status}, objective={self.solver.objective} ns, "
+            f"{self.solver.status}, objective={self.solver.reported_objective} ns, "
             f"predicted={self.predicted_time:.6g}s, compile={self.compile_time:.3f}s, "
             f"time to best={self.solver.time_to_best}s, solver={self.solver.elapsed}s, "
             f"predicted/compiled bytes={self.predicted_memory}/{self.compiled_memory}\n{self.coverage}"
@@ -300,6 +311,7 @@ class Optimizer:
             XLA_AUTO_SHARDING_MODEL_RESHARDING_MEMORY="0",
             XLA_IOPDDL_SOLVER_PATH=solver,
             XLA_IOPDDL_DUMP_DIR=str(directory),
+            XLA_IOPDDL_NORMALIZATION_OUT=str(directory / "objective-offset"),
             XLA_IOPDDL_TIMEOUT_SECONDS=str(self.timeout),
             XLA_IOPDDL_NUM_FORKS=str(self.forks),
             XLA_IOPDDL_SEED=str(self.seed),
@@ -380,6 +392,7 @@ class Optimizer:
             solution.get("time_to_best_seconds"),
             solution.get("proven_optimal", False)
             or solution.get("native_status") == "OPTIMAL",
+            _objective_offset(directory),
         )
         peak = self._compiled_peak(executable)
         cov = self._coverage(executable, model, directory)
@@ -397,7 +410,7 @@ class Optimizer:
             vector = tuple(solution["strategies"])
             score, live = validate_assignment(json.loads(graph)["problem"], vector)
             pairs = self._read_pairs(self.crosscut_file) if self.crosscut_file else ()
-            assignment = Assignment(vector, graph_digest(graph), score, live, self.mesh, pairs)
+            assignment = Assignment(vector, graph_digest(graph), score, live, self.mesh, pairs, solver.objective_offset)
         return Plan(executable, model, cov, solver, int(solution["max_usage"]), peak, 0,
                     crosscut_count=count, assignment=assignment)
 
@@ -415,6 +428,7 @@ class Optimizer:
                         else None)
         return replace(plan, solver=SolverResult(
             result.status, assignment.objective, result.elapsed, published_at, result.proven_optimal,
+            assignment.objective_offset,
         ))
 
     @staticmethod
@@ -486,6 +500,7 @@ class Optimizer:
                 output = root / "request.pb"
                 settings = env | {
                     "XLA_IOPDDL_REQUEST_OUT": str(output), "XLA_IOPDDL_DUMP_DIR": str(root),
+                    "XLA_IOPDDL_NORMALIZATION_OUT": str(root / "objective-offset"),
                 }
                 if links:
                     settings["XLA_AUTO_SHARDING_CROSSCUT_FILE"] = str(links)
@@ -509,11 +524,13 @@ class Optimizer:
                                              mode="relaxed" if self.crosscuts == "combined" else self.crosscuts,
                                              period=1 if self.crosscuts == "combined" else 2)))
                 if not pairs:
-                    return ShardingProblem(graph.read_bytes(), untied_request.read_bytes(), self.mesh)
+                    return ShardingProblem(graph.read_bytes(), untied_request.read_bytes(), self.mesh,
+                                           objective_offset=_objective_offset(graph.parent))
                 links = folder / "crosscuts.links"
                 write_crosscuts(graph, links, pairs)
             graph, request = export_pass("problem", links)
-            return ShardingProblem(graph.read_bytes(), request.read_bytes(), self.mesh, pairs)
+            return ShardingProblem(graph.read_bytes(), request.read_bytes(), self.mesh, pairs,
+                                   _objective_offset(graph.parent))
 
     def replay(self, fn, *args, assignment, compiled_memory_budget=None, replicated_args=(), **kwargs):
         """Compile a saved assignment on the live mesh, without searching again."""
@@ -552,7 +569,8 @@ class Optimizer:
         executable = self._lower(fn, args, kwargs, mesh, options).compile()
         peak = self._compiled_peak(executable)
         return Plan(executable, model, self._coverage(executable, model, folder),
-                    SolverResult("feasible", assignment.objective, None, None, False),
+                    SolverResult("feasible", assignment.objective, None, None, False,
+                                 assignment.objective_offset),
                     assignment.live_peak_bytes, peak, time.perf_counter() - start,
                     crosscut_count=len(assignment.crosscuts), assignment=assignment)
 

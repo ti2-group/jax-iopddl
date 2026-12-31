@@ -62,8 +62,18 @@ class Assignment:
     live_peak_bytes: int
     mesh: tuple[int, ...]
     crosscuts: tuple[tuple[int, int], ...] = ()
+    objective_offset: int | None = None
+
+    @property
+    def reported_objective(self):
+        """Solver score with the graph-wide normalization constant removed."""
+        return self.objective - (self.objective_offset or 0)
 
     def __post_init__(self):
+        if self.objective_offset is not None and (
+            type(self.objective_offset) is not int or self.objective_offset < 0
+        ):
+            raise ValueError("Invalid objective normalization offset")
         for name in ("strategies", "mesh"):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         object.__setattr__(self, "crosscuts", tuple(map(tuple, self.crosscuts)))
@@ -117,6 +127,7 @@ class ShardingProblem:
     request: bytes = field(repr=False)
     mesh: tuple[int, ...]
     crosscuts: tuple[tuple[int, int], ...] = ()
+    objective_offset: int | None = None
 
     def save(self, directory):
         root = Path(directory)
@@ -126,6 +137,7 @@ class ShardingProblem:
         (root / "manifest.json").write_text(json.dumps({
             "version": 1, "mesh": self.mesh, "crosscuts": self.crosscuts,
             "graph_sha256": graph_digest(self.graph), "request_sha256": graph_digest(self.request),
+            "objective_offset": self.objective_offset,
         }) + "\n")
 
     @classmethod
@@ -136,7 +148,8 @@ class ShardingProblem:
         if (manifest["version"] != 1 or graph_digest(graph) != manifest["graph_sha256"]
                 or graph_digest(request) != manifest["request_sha256"]):
             raise ValueError("Invalid sharding problem manifest or input hash")
-        return cls(graph, request, tuple(manifest["mesh"]), tuple(map(tuple, manifest["crosscuts"])))
+        return cls(graph, request, tuple(manifest["mesh"]), tuple(map(tuple, manifest["crosscuts"])),
+                   manifest.get("objective_offset"))
 
     def solve(self, *, solver="iopddl", seed=1, timeout=300, workers=8, checkpoints=None,
               log_dir=None):
@@ -165,7 +178,7 @@ class ShardingProblem:
     def _checkpoint(self, t, choices, problem):
         score, peak = validate_assignment(problem, choices)
         return Checkpoint(t, Assignment(tuple(choices), graph_digest(self.graph), score, peak,
-                                        self.mesh, self.crosscuts))
+                                        self.mesh, self.crosscuts, self.objective_offset))
 
     def _iopddl(self, root, problem, seed, timeout, workers, cutoffs, mode):
         from .optimizer import _solver_binary
@@ -244,7 +257,7 @@ class ShardingProblem:
                         rejected += 1
                         continue
                     record = Checkpoint(stamp, Assignment(tuple(vector), digest, score, peak,
-                                                          self.mesh, self.crosscuts))
+                                                          self.mesh, self.crosscuts, self.objective_offset))
                     if final == "1":
                         returned = record
                         continue

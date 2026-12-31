@@ -35,7 +35,8 @@ limitations under the License.
 namespace xla {
 namespace spmd {
 
-EdgeReshardingCostMatrix Normalize(const EdgeReshardingCostMatrix& edge_cost) {
+EdgeReshardingCostMatrix Normalize(const EdgeReshardingCostMatrix& edge_cost,
+                                  double* shift) {
   double min_communication_cost = std::numeric_limits<double>::max();
   for (int i = 0; i < edge_cost.n_; ++i) {
     for (int j = 0; j < edge_cost.m_; ++j) {
@@ -43,6 +44,7 @@ EdgeReshardingCostMatrix Normalize(const EdgeReshardingCostMatrix& edge_cost) {
           std::min(min_communication_cost, edge_cost(i, j).communication_cost);
     }
   }
+  if (shift) *shift = std::max(0.0, -min_communication_cost);
   if (min_communication_cost >= 0) return edge_cost;
   EdgeReshardingCostMatrix normalized_edge_cost = edge_cost;
   for (int i = 0; i < edge_cost.n_; ++i) {

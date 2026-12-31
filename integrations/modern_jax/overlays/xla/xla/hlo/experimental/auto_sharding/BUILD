@@ -33,6 +33,7 @@ cc_library(
     ],
     hdrs = [
         "auto_sharding.h",
+        "decode_pricing.h",
     ],
     compatible_with = get_compatible_with_libtpu_portable(),
     deps = [
@@ -692,5 +693,38 @@ xla_cc_binary(
         ":auto_sharding_strategy",
         "@com_google_ortools//ortools/linear_solver:linear_solver",
         "@com_google_ortools//ortools/linear_solver/proto_solver:sat_proto_solver",
+    ],
+)
+
+xla_cc_test(
+    name = "collective_pricing_test",
+    srcs = ["collective_pricing_test.cc"],
+    deps = [
+        ":auto_sharding_device_mesh",
+        ":auto_sharding_option",
+        ":cluster_environment",
+        ":profiling_result",
+        "//xla:shape_util",
+        "//xla/hlo/ir:hlo",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+xla_cc_test(
+    name = "decode_pricing_test",
+    srcs = [
+        "decode_pricing.h",
+        "decode_pricing_test.cc",
+    ],
+    deps = [
+        "//xla:shape_util",
+        "//xla/hlo/ir:hlo",
+        "//xla:xla_data_proto_cc",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
     ],
 )

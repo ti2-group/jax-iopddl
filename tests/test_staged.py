@@ -113,14 +113,19 @@ class StagedTests(unittest.TestCase):
         runner = Path(jaxlib.__file__).with_name("iopddl_request_runner")
         if not runner.is_file():
             self.skipTest("the jaxlib wheel with the runner is not installed")
-        problem = io.ShardingProblem(json.dumps(GRAPH).encode(), fixture_request(), (2,))
+        problem = io.ShardingProblem(json.dumps(GRAPH).encode(), fixture_request(), (2,),
+                                     objective_offset=2)
         with tempfile.TemporaryDirectory() as work:
             path = Path(work)
+            problem.save(path / "problem")
+            problem = io.ShardingProblem.load(path / "problem")
             result = problem.solve(solver="cp_sat", seed=10, workers=8, timeout=5,
                                    checkpoints=(1, 5), log_dir=path / "journal")
             self.assertTrue(result.proven_optimal)
             self.assertLess(result.first_feasible, 5)
             self.assertEqual(result.checkpoints[5].assignment.objective, 6)
+            self.assertEqual(result.checkpoints[5].assignment.reported_objective, 4)
+            self.assertEqual(result.returned.assignment.objective_offset, 2)
             self.assertEqual(result.returned.assignment.strategies, (1, 0))
             self.assertIn("random_seed: 10", (path / "journal/solve.log").read_text())
             result.save(path / "result.json")

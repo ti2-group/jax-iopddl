@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <utility>
@@ -69,8 +70,7 @@ std::optional<double> CalibratedCollectiveCost(
     flat_beta_name.insert(kPrefixLength, "FLAT_");
     alpha = AxisEnvironmentValue(flat_alpha_name.c_str(), /*axis=*/0);
     beta = AxisEnvironmentValue(flat_beta_name.c_str(), /*axis=*/0);
-  }
-  if (!alpha || !beta) {
+  } else {
     alpha = AxisEnvironmentValue(alpha_name, axis);
     beta = AxisEnvironmentValue(beta_name, axis);
   }
@@ -92,6 +92,157 @@ double NonnegativeEnvironmentDouble(const char* name, double fallback) {
 
 }  // namespace
 
+std::vector<int64_t> ClusterEnvironment::ParticipantAxes(
+    const TileAssignment& tiles, absl::Span<const int64_t> dims) const {
+  absl::flat_hash_map<int64_t, std::vector<int64_t>> coordinates;
+  device_mesh_.Each([&](absl::Span<const int64_t> index, int64_t id) {
+    coordinates[id].assign(index.begin(), index.end());
+  });
+  absl::btree_set<int64_t> axes;
+  bool unknown = false;
+  tiles.Each([&](absl::Span<const int64_t> index, int64_t id) {
+    std::vector<int64_t> base(index.begin(), index.end());
+    for (int64_t dim : dims) base[dim] = 0;
+    const int64_t first = tiles(base);
+    if (!coordinates.contains(id) || !coordinates.contains(first)) {
+      unknown = true;
+      return;
+    }
+    for (int i = 0; i < device_mesh_.num_dimensions(); ++i) {
+      if (coordinates.at(id)[i] != coordinates.at(first)[i]) axes.insert(i);
+    }
+  });
+  if (unknown) return non_zero_mesh_dims_;
+  return {axes.begin(), axes.end()};
+}
+
+std::vector<int64_t> ClusterEnvironment::TensorAxes(
+    const HloSharding& sharding, absl::Span<const int64_t> dims) const {
+  if (!sharding.IsTiled() || dims.empty()) return {};
+  std::vector<int64_t> active;
+  for (int64_t dim : dims) {
+    if (dim >= 0 && dim < sharding.TiledDataRank() &&
+        sharding.dimension(dim) > 1) {
+      if (sharding.dimension(dim) == total_devices_) return non_zero_mesh_dims_;
+      active.push_back(dim);
+    }
+  }
+  if (active.empty()) return {};
+  auto mapping = GetTensorDimToMeshDimMixedMeshSharding(
+      sharding.TiledDataRank(), sharding, device_mesh_,
+      /*consider_reverse_device_meshes=*/true);
+  if (!mapping.ok()) return ParticipantAxes(sharding.tile_assignment(), active);
+  absl::btree_set<int64_t> axes;
+  for (int64_t dim : active) {
+    for (int64_t axis : (*mapping)[dim]) {
+      if (device_mesh_.dim(axis) > 1) axes.insert(axis);
+    }
+  }
+  return {axes.begin(), axes.end()};
+}
+
+double ClusterEnvironment::GroupCost(Collective kind, double bytes,
+                                     absl::Span<const int64_t> axes,
+                                     int64_t group_size) const {
+  absl::btree_set<int64_t> physical;
+  for (int64_t axis : axes) {
+    if (axis >= 0 && axis < device_mesh_.num_dimensions() &&
+        device_mesh_.dim(axis) > 1)
+      physical.insert(axis);
+  }
+  if (physical.empty()) return 0;
+  if (group_size == 0) {
+    group_size = 1;
+    for (int64_t axis : physical) group_size *= device_mesh_.dim(axis);
+  }
+  if (group_size <= 1) return 0;
+  const auto& option = auto_sharding_option_;
+  const char* op;
+  double factor = static_cast<double>(group_size - 1) / group_size;
+  switch (kind) {
+    case Collective::kGather:
+      if (option.force_override_all_gather_cost) return option.all_gather_cost;
+      op = "ALL_GATHER";
+      break;
+    case Collective::kReduce:
+      if (option.force_override_all_reduce_cost) return option.all_reduce_cost;
+      op = "ALL_REDUCE";
+      factor *= 2;
+      break;
+    case Collective::kScatter:
+      if (option.force_override_reduce_scatter_cost)
+        return option.reduce_scatter_cost;
+      op = "REDUCE_SCATTER";
+      break;
+    case Collective::kAllToAll:
+      if (option.force_override_all_to_all_cost) return option.all_to_all_cost;
+      op = "ALL_TO_ALL";
+      factor /= group_size;
+      break;
+  }
+  const bool full = group_size == original_device_mesh_.num_elements();
+  const std::string prefix = std::string("XLA_AUTO_SHARDING_") + op;
+  const std::string alpha = prefix + "_ALPHA";
+  const std::string beta = prefix + "_BETA";
+  if (full && (physical.size() > 1 || device_mesh_.num_dimensions() == 1)) {
+    if (auto measured = CalibratedCollectiveCost(alpha.c_str(), beta.c_str(), 0,
+                                                 true, factor, bytes))
+      return *measured;
+  }
+  // With no matching group measurement, use the bottleneck of the actual
+  // axes. An equal-sized axis elsewhere in the mesh may be much faster.
+  double cost = 0;
+  for (int64_t axis : physical) {
+    double stage = 0;
+    if (group_size != device_mesh_.dim(axis)) {
+      stage = CalibratedCollectiveCost(alpha.c_str(), beta.c_str(), axis, false,
+                                       factor, bytes)
+                  .value_or(std::round(mesh_alpha_[axis] +
+                                       mesh_beta_[axis] * factor * bytes));
+    } else {
+      switch (kind) {
+        case Collective::kGather:
+          stage = AllGatherCost(bytes, axis);
+          break;
+        case Collective::kReduce:
+          stage = AllReduceCost(bytes, axis);
+          break;
+        case Collective::kScatter:
+          stage = ReduceScatterCost(bytes, axis);
+          break;
+        case Collective::kAllToAll:
+          stage = AllToAllCost(bytes, axis);
+          break;
+      }
+    }
+    cost = std::max(cost, stage);
+  }
+  return cost;
+}
+
+double ClusterEnvironment::ReductionCost(const HloSharding& input,
+                                         const HloSharding& output,
+                                         absl::Span<const int64_t> reduced_dims,
+                                         double local_output_bytes) const {
+  if (!input.IsTiled()) return 0;
+  std::vector<int64_t> output_dims(output.IsTiled() ? output.TiledDataRank()
+                                                    : 0);
+  std::iota(output_dims.begin(), output_dims.end(), 0);
+  const auto kept = TensorAxes(output, output_dims);
+  std::vector<int64_t> scatter, reduce;
+  double bytes = local_output_bytes;
+  for (int64_t axis : TensorAxes(input, reduced_dims)) {
+    if (std::find(kept.begin(), kept.end(), axis) != kept.end()) {
+      scatter.push_back(axis);
+      bytes *= device_mesh_.dim(axis);
+    } else {
+      reduce.push_back(axis);
+    }
+  }
+  return GroupCost(Collective::kScatter, bytes, scatter) +
+         GroupCost(Collective::kReduce, local_output_bytes, reduce);
+}
+
 double ClusterEnvironment::AllGatherCost(double num_bytes, int mesh_dim) const {
   if (auto_sharding_option_.force_override_all_gather_cost) {
     return auto_sharding_option_.all_gather_cost;
@@ -106,7 +257,7 @@ double ClusterEnvironment::AllGatherCost(double num_bytes, int mesh_dim) const {
   if (auto calibrated = CalibratedCollectiveCost(
           "XLA_AUTO_SHARDING_ALL_GATHER_ALPHA",
           "XLA_AUTO_SHARDING_ALL_GATHER_BETA", mesh_dim,
-          device_mesh_.num_dimensions() == 1,
+          /*flattened_mesh=*/false,
           static_cast<double>(num_devices - 1) / num_devices, num_bytes)) {
     return *calibrated;
   }
@@ -117,58 +268,23 @@ double ClusterEnvironment::AllGatherCost(double num_bytes, int mesh_dim) const {
 }
 
 double ClusterEnvironment::FlatMeshAllGatherCost(double num_bytes) const {
-  if (auto_sharding_option_.force_override_all_gather_cost) {
-    return auto_sharding_option_.all_gather_cost;
-  }
-  if (total_devices_ <= 1) return 0.0;
-  if (auto calibrated = CalibratedCollectiveCost(
-          "XLA_AUTO_SHARDING_ALL_GATHER_ALPHA",
-          "XLA_AUTO_SHARDING_ALL_GATHER_BETA", /*axis=*/0,
-          /*flattened_mesh=*/true,
-          static_cast<double>(total_devices_ - 1) / total_devices_,
-          num_bytes)) {
-    return *calibrated;
-  }
-
-  // Older profiles have no flattened-mesh row.  A flattened collective is at
-  // least as expensive as its slowest logical-axis stage.  This fallback is
-  // deliberately topology-based and contains no workload-specific factor.
-  double cost = 0.0;
-  for (int mesh_dim : non_zero_mesh_dims_) {
-    cost = std::max(cost, AllGatherCost(num_bytes, mesh_dim));
-  }
-  return cost;
+  return GroupCost(Collective::kGather, num_bytes, non_zero_mesh_dims_);
 }
 
 double ClusterEnvironment::FlatMeshAllToAllCost(double num_bytes) const {
-  if (auto_sharding_option_.force_override_all_to_all_cost) {
-    return auto_sharding_option_.all_to_all_cost;
-  }
-  if (total_devices_ <= 1) return 0.0;
-  if (auto calibrated = CalibratedCollectiveCost(
-          "XLA_AUTO_SHARDING_ALL_TO_ALL_ALPHA",
-          "XLA_AUTO_SHARDING_ALL_TO_ALL_BETA", /*axis=*/0,
-          /*flattened_mesh=*/true,
-          static_cast<double>(total_devices_ - 1) /
-              (total_devices_ * total_devices_),
-          num_bytes)) {
-    return *calibrated;
-  }
-  double cost = 0.0;
-  for (int mesh_dim : non_zero_mesh_dims_) {
-    cost = std::max(cost, AllToAllCost(num_bytes, mesh_dim));
-  }
-  return cost;
+  return GroupCost(Collective::kAllToAll, num_bytes, non_zero_mesh_dims_);
 }
 
 double ClusterEnvironment::FlatMeshCollectivePermuteCost(
     double num_bytes) const {
   if (total_devices_ <= 1) return 0.0;
-  if (auto calibrated = CalibratedCollectiveCost(
-          "XLA_AUTO_SHARDING_COLLECTIVE_PERMUTE_ALPHA",
-          "XLA_AUTO_SHARDING_COLLECTIVE_PERMUTE_BETA", /*axis=*/0,
-          /*flattened_mesh=*/true, /*byte_factor=*/1.0, num_bytes)) {
-    return *calibrated;
+  if (total_devices_ == original_device_mesh_.num_elements()) {
+    if (auto calibrated = CalibratedCollectiveCost(
+            "XLA_AUTO_SHARDING_COLLECTIVE_PERMUTE_ALPHA",
+            "XLA_AUTO_SHARDING_COLLECTIVE_PERMUTE_BETA", /*axis=*/0,
+            /*flattened_mesh=*/true, /*byte_factor=*/1.0, num_bytes)) {
+      return *calibrated;
+    }
   }
   // A missing flattened profile falls back to the slowest measured logical
   // axis, matching the critical-path convention used by calibration.
@@ -179,6 +295,9 @@ double ClusterEnvironment::FlatMeshCollectivePermuteCost(
             "XLA_AUTO_SHARDING_COLLECTIVE_PERMUTE_BETA", mesh_dim,
             /*flattened_mesh=*/false, /*byte_factor=*/1.0, num_bytes)) {
       cost = std::max(cost, *calibrated);
+    } else {
+      cost = std::max(cost,
+                      mesh_alpha_[mesh_dim] + mesh_beta_[mesh_dim] * num_bytes);
     }
   }
   return cost;
@@ -191,33 +310,24 @@ double ClusterEnvironment::AllReduceCost(double num_bytes, int32_t mesh_dim,
     return auto_sharding_option_.all_reduce_cost;
   }
 
+  if (mesh_dim_another != -1) {
+    return GroupCost(Collective::kReduce, num_bytes,
+                     {mesh_dim, mesh_dim_another});
+  }
   if (prof_result_.Enabled()) {
     return prof_result_.EstimateAllReduceCost(cached_replica_groups_[mesh_dim],
                                               num_bytes / 4, "float32");
   }
-  double alpha, beta;
-  int64_t num_devices;
-  if (mesh_dim_another == -1) {
-    // Only communicating on one mesh dimension.
-    alpha = mesh_alpha_[mesh_dim];
-    beta = mesh_beta_[mesh_dim];
-    num_devices = device_mesh_.dim(mesh_dim);
-    if (auto calibrated = CalibratedCollectiveCost(
-            "XLA_AUTO_SHARDING_ALL_REDUCE_ALPHA",
-            "XLA_AUTO_SHARDING_ALL_REDUCE_BETA", mesh_dim,
-            device_mesh_.num_dimensions() == 1,
-            2.0 * (num_devices - 1) / num_devices, num_bytes)) {
-      return *calibrated;
-    }
-  } else {
-    // Communicating through both mesh dimensions.
-    alpha = std::max(mesh_alpha_[mesh_dim], mesh_alpha_[mesh_dim_another]);
-    beta = std::max(mesh_beta_[mesh_dim], mesh_beta_[mesh_dim_another]);
-    num_devices = device_mesh_.num_elements();
-  }
-  return (
-      round(alpha + beta * 2 * (num_devices - 1) / num_devices * num_bytes) +
-      0.01);
+  const int64_t n = device_mesh_.dim(mesh_dim);
+  const double factor = 2.0 * (n - 1) / n;
+  if (auto cost = CalibratedCollectiveCost(
+          "XLA_AUTO_SHARDING_ALL_REDUCE_ALPHA",
+          "XLA_AUTO_SHARDING_ALL_REDUCE_BETA", mesh_dim,
+          /*flattened_mesh=*/false, factor, num_bytes))
+    return *cost;
+  return round(mesh_alpha_[mesh_dim] +
+               mesh_beta_[mesh_dim] * factor * num_bytes) +
+         0.01;
 }
 
 double ClusterEnvironment::ReduceScatterCost(double num_bytes,
@@ -235,7 +345,7 @@ double ClusterEnvironment::ReduceScatterCost(double num_bytes,
   if (auto calibrated = CalibratedCollectiveCost(
           "XLA_AUTO_SHARDING_REDUCE_SCATTER_ALPHA",
           "XLA_AUTO_SHARDING_REDUCE_SCATTER_BETA", mesh_dim,
-          device_mesh_.num_dimensions() == 1,
+          /*flattened_mesh=*/false,
           static_cast<double>(num_devices - 1) / num_devices, num_bytes)) {
     return *calibrated;
   }
@@ -270,28 +380,56 @@ double ClusterEnvironment::AllToAllCost(double num_bytes, int mesh_dim) const {
   if (auto calibrated = CalibratedCollectiveCost(
           "XLA_AUTO_SHARDING_ALL_TO_ALL_ALPHA",
           "XLA_AUTO_SHARDING_ALL_TO_ALL_BETA", mesh_dim,
-          device_mesh_.num_dimensions() == 1,
-          static_cast<double>(num_devices - 1) /
-              (num_devices * num_devices), num_bytes)) {
+          /*flattened_mesh=*/false,
+          static_cast<double>(num_devices - 1) / (num_devices * num_devices),
+          num_bytes)) {
     return *calibrated;
   }
   return AllToAllCostUtil(num_bytes, mesh_dim, num_devices);
 }
 
-template <typename T>
-bool IsSubset(absl::btree_set<T> superset, absl::btree_set<T> subset) {
-  for (const T& element : subset) {
-    if (!superset.contains(element)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// Do not consider device id changes yet.
 double ClusterEnvironment::ReshardingCostMixedMeshShape(
     const Shape& shape, const HloSharding& src_sharding,
     const HloSharding& dst_sharding) const {
+  if (src_sharding == dst_sharding || src_sharding.IsReplicated()) return 0;
+  if (dst_sharding.IsReplicated())
+    return OverestimateReplicationCost(shape, src_sharding, device_mesh_);
+  if (!src_sharding.IsTiled() || !dst_sharding.IsTiled())
+    return OverestimateReplicationCost(shape, src_sharding, device_mesh_);
+  // Match GSPMD's slice/gather through a compatible device ordering.
+  // The replication suffix can split a physical mesh axis (e.g. 8 -> 4x2).
+  if (src_sharding.HasPartialReplication()) {
+    if (auto sliced = PartialReplicateReshardCompatibleSharding(src_sharding,
+                                                                dst_sharding)) {
+      if (*sliced == dst_sharding) return 0;
+      return TryCollectivePermuteForResharding(shape, *sliced, dst_sharding);
+    }
+  }
+  if (dst_sharding.HasPartialReplication()) {
+    if (auto source = PartialReplicateReshardCompatibleSharding(dst_sharding,
+                                                                src_sharding)) {
+      double cost =
+          (*source == src_sharding)
+              ? 0
+              : TryCollectivePermuteForResharding(shape, src_sharding, *source);
+      double bytes = ByteSizeOfShapeWithSharding(shape, *source);
+      for (int64_t dim = source->TiledDataRank() - 1; dim >= 0; --dim) {
+        const int64_t width =
+            source->dimension(dim) / dst_sharding.dimension(dim);
+        if (width <= 1) continue;
+        const auto& tiles = source->tile_assignment();
+        std::vector<int64_t> split(tiles.dimensions().begin(),
+                                   tiles.dimensions().end());
+        split[dim] /= width;
+        split.insert(split.begin() + dim + 1, width);
+        cost +=
+            GroupCost(Collective::kGather, bytes,
+                      ParticipantAxes(tiles.Reshape(split), {dim + 1}), width);
+        bytes *= width;
+      }
+      return cost;
+    }
+  }
   absl::StatusOr<std::vector<absl::btree_set<int64_t>>>
       src_tensor_dim_to_mesh_axis = GetTensorDimToMeshDimMixedMeshSharding(
           shape.dimensions().size(), src_sharding, device_mesh_,
@@ -301,7 +439,7 @@ double ClusterEnvironment::ReshardingCostMixedMeshShape(
           shape.dimensions().size(), dst_sharding, device_mesh_,
           /*consider_reverse_device_meshes=*/true);
   if (!src_tensor_dim_to_mesh_axis.ok() || !dst_tensor_dim_to_mesh_axis.ok()) {
-    return OverestimateReplicationCost(shape, src_sharding, device_mesh_);
+    return TryCollectivePermuteForResharding(shape, src_sharding, dst_sharding);
   }
 
   // Keep the analytical edge model consistent with GSPMD's actual complex
@@ -312,81 +450,50 @@ double ClusterEnvironment::ReshardingCostMixedMeshShape(
   // sequence of all-to-alls, even though PartitionedHlo::ReshardNoCache takes
   // its involuntary-full-rematerialization path.  Detect the same many-to-one
   // ownership change and charge the full replication that the backend emits.
-  auto has_merged_axis_owners = [](
-                                    const std::vector<absl::btree_set<int64_t>>&
-                                        from,
-                                    const std::vector<absl::btree_set<int64_t>>&
-                                        to) {
-    for (size_t to_dim = 0; to_dim < to.size(); ++to_dim) {
-      absl::btree_set<size_t> owners;
-      for (int64_t mesh_axis : to[to_dim]) {
-        for (size_t from_dim = 0; from_dim < from.size(); ++from_dim) {
-          if (from[from_dim].contains(mesh_axis)) {
-            owners.insert(from_dim);
-            break;
+  const int64_t rank = src_sharding.TiledDataRank();
+  auto has_merged_axis_owners =
+      [rank](const std::vector<absl::btree_set<int64_t>>& from,
+             const std::vector<absl::btree_set<int64_t>>& to) {
+        for (int64_t to_dim = 0; to_dim < rank; ++to_dim) {
+          absl::btree_set<size_t> owners;
+          for (int64_t mesh_axis : to[to_dim]) {
+            for (int64_t from_dim = 0; from_dim < rank; ++from_dim) {
+              if (from[from_dim].contains(mesh_axis)) {
+                owners.insert(from_dim);
+                break;
+              }
+            }
           }
+          if (owners.size() > 1 && from[to_dim] != to[to_dim]) return true;
         }
-      }
-      if (owners.size() > 1 && from[to_dim] != to[to_dim]) return true;
-    }
-    return false;
-  };
+        return false;
+      };
   if (has_merged_axis_owners(*src_tensor_dim_to_mesh_axis,
                              *dst_tensor_dim_to_mesh_axis) ||
       has_merged_axis_owners(*dst_tensor_dim_to_mesh_axis,
                              *src_tensor_dim_to_mesh_axis)) {
-    return OverestimateReplicationCost(shape, src_sharding, device_mesh_);
+    return TryCollectivePermuteForResharding(shape, src_sharding, dst_sharding);
   }
 
-  std::vector<int64_t> collective_mesh_axes;
-  // Only consider sharded dimensions, do not consider replicate_on_last_dim.
-  for (size_t i = 0; i < shape.dimensions().size(); ++i) {
-    if ((*src_tensor_dim_to_mesh_axis)[i] ==
-        (*dst_tensor_dim_to_mesh_axis)[i]) {
-      continue;
-    }
-    if (IsSubset((*dst_tensor_dim_to_mesh_axis)[i],
-                 (*src_tensor_dim_to_mesh_axis)[i])) {
-      // do nothing; the dst is sharded more than the src
-      continue;
-    }
-    if (!IsSubset((*src_tensor_dim_to_mesh_axis)[i],
-                  (*dst_tensor_dim_to_mesh_axis)[i])) {
-      // Do not support this sharding, assuming it is gonna be very expensive.
-      return OverestimateReplicationCost(shape, src_sharding, device_mesh_);
-    }
-    for (int64_t mesh_dim : (*src_tensor_dim_to_mesh_axis)[i]) {
-      if (!(*dst_tensor_dim_to_mesh_axis)[i].contains(mesh_dim)) {
-        collective_mesh_axes.push_back(mesh_dim);
-      }
-    }
+  const auto& src = *src_tensor_dim_to_mesh_axis;
+  const auto& dst = *dst_tensor_dim_to_mesh_axis;
+  absl::btree_set<int64_t> used;
+  for (int d = 0; d < dst_sharding.TiledDataRank(); ++d) {
+    used.insert(dst[d].begin(), dst[d].end());
   }
-
-  auto is_mesh_axis_used_for_dst_sharding = [&](int64_t mesh_dim) {
-    int end = dst_sharding.ReplicateOnLastTileDim()
-                  ? dst_tensor_dim_to_mesh_axis->size() - 1
-                  : dst_tensor_dim_to_mesh_axis->size();
-    for (int i = 0; i < end; ++i) {
-      if ((*dst_tensor_dim_to_mesh_axis)[i].contains(mesh_dim)) {
-        return true;
-      }
+  double cost = 0;
+  double bytes = ByteSizeOfShapeWithSharding(shape, src_sharding);
+  for (int d = src_sharding.TiledDataRank() - 1; d >= 0; --d) {
+    std::vector<int64_t> gather, exchange;
+    for (int64_t axis : src[d]) {
+      if (dst[d].contains(axis)) continue;
+      (used.contains(axis) ? exchange : gather).push_back(axis);
     }
-    return false;
-  };
-
-  double resharding_cost = 0.0;
-  double communication_bytes =
-      ByteSizeOfShapeWithSharding(shape, src_sharding);
-  for (int mesh_dim : collective_mesh_axes) {
-    bool used_for_dst_sharding = is_mesh_axis_used_for_dst_sharding(mesh_dim);
-    if (used_for_dst_sharding) {
-      resharding_cost += AllToAllCost(communication_bytes, mesh_dim);
-    } else {
-      resharding_cost += AllGatherCost(communication_bytes, mesh_dim);
-      communication_bytes *= device_mesh_.dim(mesh_dim);
-    }
+    cost += GroupCost(Collective::kAllToAll, bytes, exchange);
+    cost += GroupCost(Collective::kGather, bytes, gather);
+    for (int64_t axis : gather) bytes *= device_mesh_.dim(axis);
   }
-  return resharding_cost;
+  return cost;
 }
 
 double ClusterEnvironment::CollectivePermuteCost(
@@ -400,18 +507,39 @@ double ClusterEnvironment::CollectivePermuteCost(
     }
     device_to_index_map[device] = indices_vector;
   });
-  double max_cost = 0;
-  for (const auto& pair : src_dst_pairs) {
-    auto src_device_indices = device_to_index_map[pair.first];
-    auto dst_device_indices = device_to_index_map[pair.second];
-    CHECK_EQ(src_device_indices.size(), dst_device_indices.size());
-    double pair_cost = 0;
-    for (size_t i = 0; i < src_device_indices.size(); ++i) {
-      pair_cost += (src_device_indices[i] == dst_device_indices[i])
-                       ? 0.0
-                       : (mesh_alpha_[i] + mesh_beta_[i] * num_bytes);
+  if (src_dst_pairs.size() == total_devices_ &&
+      non_zero_mesh_dims_.size() > 1 && total_devices_ > 1) {
+    absl::flat_hash_map<int64_t, int64_t> next;
+    for (const auto& [src, dst] : src_dst_pairs) next[src] = dst;
+    const bool complete = next.size() == total_devices_;
+    int64_t cursor = src_dst_pairs.front().first;
+    while (next.contains(cursor)) {
+      const int64_t dest = next.at(cursor);
+      next.erase(cursor);
+      cursor = dest;
     }
-    max_cost = std::max(pair_cost, max_cost);
+    if (complete && next.empty() && cursor == src_dst_pairs.front().first)
+      return FlatMeshCollectivePermuteCost(num_bytes);
+  }
+  double max_cost = 0;
+  for (const auto& [src, dst] : src_dst_pairs) {
+    if (src == dst) continue;
+    if (!device_to_index_map.contains(src) ||
+        !device_to_index_map.contains(dst)) {
+      return FlatMeshCollectivePermuteCost(num_bytes);
+    }
+    const auto& from = device_to_index_map.at(src);
+    const auto& to = device_to_index_map.at(dst);
+    double pair_cost = 0;
+    for (int i = 0; i < from.size(); ++i) {
+      if (from[i] == to[i]) continue;
+      pair_cost += CalibratedCollectiveCost(
+                       "XLA_AUTO_SHARDING_COLLECTIVE_PERMUTE_ALPHA",
+                       "XLA_AUTO_SHARDING_COLLECTIVE_PERMUTE_BETA", i,
+                       device_mesh_.num_dimensions() == 1, 1, num_bytes)
+                       .value_or(mesh_alpha_[i] + mesh_beta_[i] * num_bytes);
+    }
+    max_cost = std::max(max_cost, pair_cost);
   }
   return max_cost;
 }
@@ -424,13 +552,27 @@ double ClusterEnvironment::OverestimateReplicationCost(
   if (src_sharding.IsReplicated()) {
     return 0;
   }
-  int64_t bytes_moved = ByteSizeOfShapeWithSharding(shape, src_sharding);
+  double bytes_moved = ByteSizeOfShapeWithSharding(shape, src_sharding);
   double cost = 0.0;
-  for (size_t i = 0; i < device_mesh.num_dimensions(); ++i) {
-    cost += src_sharding.IsReplicatedOrSingleDevice()
-                ? this->AllReduceCost(bytes_moved, i)
-                : this->AllGatherCost(bytes_moved, i);
-    bytes_moved *= device_mesh.dimensions()[i];
+  if (src_sharding.IsTiled() &&
+      src_sharding.num_devices() == device_mesh_.num_elements()) {
+    // AllGatherShardsInternal walks tensor dimensions in reverse order.
+    // A partitioned tensor dimension spanning both axes is one collective.
+    // The replication suffix of a partial tile is never gathered.
+    for (int64_t dim = src_sharding.TiledDataRank() - 1; dim >= 0; --dim) {
+      const int64_t width = src_sharding.dimension(dim);
+      if (width <= 1) continue;
+      cost += GroupCost(Collective::kGather, bytes_moved,
+                        TensorAxes(src_sharding, {dim}), width);
+      bytes_moved *= width;
+    }
+  } else {
+    for (int i = 0; i < device_mesh.num_dimensions(); ++i) {
+      if (device_mesh.dim(i) <= 1) continue;
+      cost += src_sharding.IsSingleDevice() ? AllReduceCost(bytes_moved, i)
+                                            : AllGatherCost(bytes_moved, i);
+      bytes_moved *= device_mesh.dim(i);
+    }
   }
   return cost;
 }
@@ -438,6 +580,9 @@ double ClusterEnvironment::OverestimateReplicationCost(
 double ClusterEnvironment::TryCollectivePermuteForResharding(
     const Shape& shape, const HloSharding& src_spec,
     const HloSharding& dst_spec) const {
+  if (dst_spec.IsReplicated() || !src_spec.IsTiled() || !dst_spec.IsTiled()) {
+    return OverestimateReplicationCost(shape, src_spec, device_mesh_);
+  }
   TileAssignment dst_spc_device_assignment = dst_spec.device_assignment();
   auto reshard_with_collective_permute = [&]() {
     std::vector<std::pair<int64_t, int64_t>> src_dst_pairs;
@@ -460,63 +605,96 @@ double ClusterEnvironment::TryCollectivePermuteForResharding(
       // ReshardWithCollectivePermute.
       return reshard_with_collective_permute();
     }
-    // Mirror PartitionedHlo::ReshardNoCache: this case is lowered directly by
-    // ReshardWithAllToAll, one collective for every source/target dimension
-    // pair. The historical cost model noticed the case but then fell through
-    // to a logical mesh approximation, which is why some long solves gained
-    // dozens of unpriced post-SPMD all-to-alls. Price the actual lowering
-    // rather than applying a blanket surcharge to every transposed partial
-    // layout.
-    std::vector<int64_t> tile_counts(src_spec.dimensions().begin(),
-                                     src_spec.dimensions().end());
+    // TryMultipleSourceTargetDims batches divisible, disjoint swaps in
+    // target-dimension order. Keep the remaining exchanges sequential.
+    using Swap = std::pair<int64_t, int64_t>;
+    std::vector<Swap> ordered(src_tgt_dims->begin(), src_tgt_dims->end());
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [](Swap a, Swap b) { return a.second < b.second; });
+    absl::btree_set<int64_t> seen;
+    std::vector<Swap> joined, rest;
+    for (auto [from, to] : ordered) {
+      if (from >= shape.dimensions().size() ||
+          to >= shape.dimensions().size() || seen.contains(from) ||
+          seen.contains(to) ||
+          shape.dimensions(from) % src_spec.dimension(from) != 0 ||
+          shape.dimensions(to) % dst_spec.dimension(to) != 0) {
+        rest.emplace_back(from, to);
+      } else {
+        seen.insert(from);
+        seen.insert(to);
+        joined.emplace_back(from, to);
+      }
+    }
+    const size_t batch = joined.size() >= 2 ? joined.size() : 0;
+    if (batch) {
+      ordered = joined;
+      ordered.insert(ordered.end(), rest.begin(), rest.end());
+    } else
+      ordered.assign(src_tgt_dims->begin(), src_tgt_dims->end());
+    absl::btree_set<int64_t> batch_axes;
+    int64_t batch_width = 1;
+    size_t index = 0;
+    TileAssignment tiles = src_spec.tile_assignment();
     const double local_bytes = ByteSizeOfShapeWithSharding(shape, src_spec);
-    double cost = 0.0;
-    for (const auto& [source_dim, target_dim] : *src_tgt_dims) {
+    double cost = 0;
+    for (const auto& [source_dim, target_dim] : ordered) {
       if (source_dim < 0 || target_dim < 0 ||
-          source_dim >= tile_counts.size() ||
-          target_dim >= tile_counts.size() ||
-          tile_counts[target_dim] <= 0 ||
-          tile_counts[source_dim] % tile_counts[target_dim] != 0) {
+          source_dim >= tiles.num_dimensions() ||
+          target_dim >= tiles.num_dimensions() || tiles.dim(target_dim) <= 0 ||
+          tiles.dim(source_dim) % tiles.dim(target_dim) != 0) {
         return OverestimateReplicationCost(shape, src_spec, device_mesh_);
       }
-      const int64_t group_size =
-          tile_counts[source_dim] / tile_counts[target_dim];
-      if (group_size <= 1) continue;
-      double collective_cost = 0.0;
-      bool matched_axis = false;
-      for (int axis = 0; axis < device_mesh_.num_dimensions(); ++axis) {
-        if (device_mesh_.dim(axis) != group_size) continue;
-        matched_axis = true;
-        // AllToAllCost takes the per-participant input payload.  Its
-        // calibrated byte factor already accounts for the collective group
-        // size, so multiplying by group_size here double-counts the traffic.
-        collective_cost =
-            std::max(collective_cost, AllToAllCost(local_bytes, axis));
+      const int64_t width = tiles.dim(source_dim) / tiles.dim(target_dim);
+      if (width <= 1) continue;
+      // The trailing factor moves from source_dim to target_dim. Mirror
+      // GetAllToAllSharding so a second exchange sees the updated device order.
+      std::vector<int64_t> split,
+          swapped(tiles.dimensions().begin(), tiles.dimensions().end());
+      int from = -1, to = -1;
+      for (int i = 0; i < tiles.num_dimensions(); ++i) {
+        if (i == source_dim || i == target_dim) {
+          split.push_back(tiles.dim(target_dim));
+          if (i == source_dim)
+            from = split.size();
+          else
+            to = split.size();
+          split.push_back(i == source_dim ? width : 1);
+        } else
+          split.push_back(tiles.dim(i));
       }
-      if (!matched_axis) {
-        for (int axis = 0; axis < device_mesh_.num_dimensions(); ++axis) {
-          if (device_mesh_.dim(axis) <= 1) continue;
-          collective_cost =
-              std::max(collective_cost, AllToAllCost(local_bytes, axis));
+      std::vector<int> perm(split.size());
+      std::iota(perm.begin(), perm.end(), 0);
+      std::swap(perm[from], perm[to]);
+      std::swap(swapped[source_dim], swapped[target_dim]);
+      const auto expanded = tiles.Reshape(split);
+      // Identify participants from physical device coordinates. Group size
+      // alone cannot distinguish rows and columns on a square mesh.
+      auto axes = ParticipantAxes(expanded, {from});
+      if (index < batch) {
+        batch_axes.insert(axes.begin(), axes.end());
+        batch_width *= width;
+        if (index + 1 == batch) {
+          const std::vector<int64_t> all(batch_axes.begin(), batch_axes.end());
+          cost +=
+              GroupCost(Collective::kAllToAll, local_bytes, all, batch_width);
         }
+      } else {
+        cost += GroupCost(Collective::kAllToAll, local_bytes, axes, width);
       }
-      cost += collective_cost;
-      tile_counts[source_dim] /= group_size;
-      tile_counts[target_dim] *= group_size;
+      ++index;
+      tiles = expanded.Transpose(perm).Reshape(swapped);
+    }
+    if (tiles != dst_spc_device_assignment &&
+        tiles.dimensions() == dst_spc_device_assignment.dimensions()) {
+      std::vector<std::pair<int64_t, int64_t>> pairs;
+      tiles.Each([&](absl::Span<const int64_t> indices, int64_t device) {
+        pairs.emplace_back(device, dst_spc_device_assignment(indices));
+      });
+      cost += CollectivePermuteCost(local_bytes, pairs);
     }
     return cost;
   }
-  // We currently do not handle these cases. These cases previously returned an
-  // infinite resharding cost. Instead, we now overestimate the actual
-  // resharding cost by decomposing the resharding operation, say from sharding
-  // s1 to sharding 2, into two steps:
-  // 1. Replicate the tensor,
-  // 2. Use dynamic-slice to extract the portion of the tensor as per sharding
-  // s2.
-  // Since we only estimate communication costs here, we only need to consider
-  // the cost of step 1, ie. replicating the tensor starting from sharding
-  // s2. We estimate this cost by invoking OverestimateReplicationCost.
-  //
   // GSPMD implements this unsupported mapping by materializing a full tensor
   // on every device before repartitioning it.  The collective estimate alone
   // misses both allocation/bandwidth pressure and the extra launch sequence,
@@ -536,7 +714,6 @@ double ClusterEnvironment::TryCollectivePermuteForResharding(
 double ClusterEnvironment::ReshardingCost(const Shape& shape,
                                           const HloSharding& src_spec,
                                           const HloSharding& dst_spec) const {
-  // TODO(zhuohan): This function can be wrong and needs more tests.
   if (src_spec == dst_spec || IsUndefined(src_spec) ||
       src_spec.IsReplicated()) {
     return 0.0;
@@ -553,139 +730,21 @@ double ClusterEnvironment::ReshardingCost(const Shape& shape,
     return OverestimateReplicationCost(shape, src_spec, original_device_mesh_);
   }
 
-  // Direct all-to-all reshards are handled by
-  // TryCollectivePermuteForResharding above using the same predicate and
-  // source/target dimension sequence as GSPMD. Keep the remaining logical
-  // gather/slice cases free of a representation-based blanket surcharge.
-  double gspmd_expansion_cost = 0.0;
-  auto WithGspmdExpansion = [&](double cost) {
-    return cost >= kInfinityCost ? cost : cost + gspmd_expansion_cost;
-  };
-
+  if (dst_spec.IsReplicated()) {
+    return OverestimateReplicationCost(shape, src_spec, device_mesh_);
+  }
+  if (src_spec.IsTiled() && dst_spec.IsTiled() &&
+      (CanReshardWithCollectivePermute(src_spec, dst_spec) ||
+       GetReshardAllToAllSourceTargetDims(src_spec, dst_spec).has_value())) {
+    return TryCollectivePermuteForResharding(shape, src_spec, dst_spec);
+  }
   CHECK(!IsUndefined(dst_spec));
-  int64_t src_n_dim = NumTileDimensions(src_spec);
-  int64_t dst_n_dim = NumTileDimensions(dst_spec);
-  // When src_spec and dst_spec are for arrays with different number of
-  // dimensions, which could happen when an instruction follows the sharding
-  // of an operand with a different shape, we need to use their
-  // TiledDataRank().
-  size_t src_rank =
-      src_spec.IsTiled() ? src_spec.TiledDataRank() : shape.dimensions().size();
-  size_t dst_rank =
-      dst_spec.IsTiled() ? dst_spec.TiledDataRank() : shape.dimensions().size();
-
-  auto get_tensor_dim_to_mesh_dim = [&](int64_t rank,
-                                        const HloSharding& sharding) {
-    if (VectorGreaterThanOneElementCount(sharding.dimensions()) == 1 &&
-        VectorGreaterThanOneElementCount(device_mesh_.dimensions()) > 1) {
-      // sharding is 1D and device_mesh is 2D or 3D
-      return GetTensorDimToMeshDimNoCrash(
-          rank, sharding, device_mesh_1d_,
-          /* consider_reverse_device_meshes */ false);
-    } else {
-      return GetTensorDimToMeshDimNoCrash(
-          rank, sharding, device_mesh_,
-          /* consider_reverse_device_meshes */ false);
-    }
-  };
-
-  auto src_tensor_dim_to_mesh_dim_or =
-      get_tensor_dim_to_mesh_dim(src_rank, src_spec);
-  auto dst_tensor_dim_to_mesh_dim_or =
-      get_tensor_dim_to_mesh_dim(dst_rank, dst_spec);
-
-  if (!src_tensor_dim_to_mesh_dim_or.ok() && dst_spec.IsReplicated()) {
-    auto equivalent_src_spec =
-        HloSharding::IotaTile(src_spec.dimensions(), src_spec.metadata());
-    if (auto equivalent_src_tensor_dim_to_mesh_dim_or =
-            get_tensor_dim_to_mesh_dim(src_rank, equivalent_src_spec);
-        equivalent_src_tensor_dim_to_mesh_dim_or.ok()) {
-      src_tensor_dim_to_mesh_dim_or = equivalent_src_tensor_dim_to_mesh_dim_or;
-    }
+  if (!src_spec.IsTiled() || !dst_spec.IsTiled() ||
+      src_spec.TiledDataRank() != shape.dimensions().size() ||
+      dst_spec.TiledDataRank() != shape.dimensions().size()) {
+    return TryCollectivePermuteForResharding(shape, src_spec, dst_spec);
   }
-
-  // TODO(pratikf) Currently, we return kInfinityCost when the input mesh shape
-  // and mesh shape in the sharding do not match. This can possibly be better
-  // handled.
-  if (!src_tensor_dim_to_mesh_dim_or.ok() ||
-      !dst_tensor_dim_to_mesh_dim_or.ok()) {
-    return WithGspmdExpansion(
-        TryCollectivePermuteForResharding(shape, src_spec, dst_spec));
-  }
-
-  std::vector<int64_t> src_tensor_dim_to_mesh_dim =
-      src_tensor_dim_to_mesh_dim_or.value();
-  std::vector<int64_t> dst_tensor_dim_to_mesh_dim =
-      dst_tensor_dim_to_mesh_dim_or.value();
-
-  if (src_n_dim != dst_n_dim && src_n_dim != -1 && dst_n_dim != -1) {
-    return WithGspmdExpansion(
-        ReshardingCostMixedMeshShape(shape, src_spec, dst_spec));
-  }
-
-  AdjustTensorMeshDimMapping(src_tensor_dim_to_mesh_dim, src_n_dim);
-  AdjustTensorMeshDimMapping(dst_tensor_dim_to_mesh_dim, dst_n_dim);
-
-  // Analyze the dims that need to dynamic-sliced or all-gather.
-  std::vector<int> slice_dims;
-  std::vector<int> all_gather_dims;
-  for (int64_t i = 0; i < std::min(src_rank, dst_rank); ++i) {
-    int src_mesh_dim = src_tensor_dim_to_mesh_dim[i];
-    int dst_mesh_dim = dst_tensor_dim_to_mesh_dim[i];
-    if (src_mesh_dim == dst_mesh_dim) {
-      continue;
-    }
-    if (src_mesh_dim == -1) {
-      slice_dims.push_back(src_mesh_dim);
-      continue;
-    }
-    if (dst_mesh_dim == -1) {
-      all_gather_dims.push_back(src_mesh_dim);
-      continue;
-    }
-    // Do not allow other re-sharding patterns. (e.g., collective-permute)
-    return WithGspmdExpansion(
-        TryCollectivePermuteForResharding(shape, src_spec, dst_spec));
-  }
-
-  // Case 1: no communication is required. Only needs dynamic-slice.
-  if (all_gather_dims.empty()) {
-    return gspmd_expansion_cost;
-  }
-
-  // Do not allow some strange re-sharding patterns.
-  if (slice_dims.size() > 1 && all_gather_dims.size() > 1) {
-    return WithGspmdExpansion(
-        TryCollectivePermuteForResharding(shape, src_spec, dst_spec));
-  }
-
-  // Case 2: all-to-all
-  if (slice_dims.size() == 1 && all_gather_dims.size() == 1) {
-    if (device_mesh_.dim(0) > 1 && device_mesh_.dim(1) > 1) {
-      return WithGspmdExpansion(
-          TryCollectivePermuteForResharding(shape, src_spec, dst_spec));
-    }
-    // Match the payload convention used by collective calibration: the input
-    // bytes held by each participant, not the global logical tensor size.
-    double bytes = ByteSizeOfShapeWithSharding(shape, src_spec);
-    return WithGspmdExpansion(AllToAllCost(bytes, all_gather_dims.front()));
-  }
-
-  // Case 3: all-gather
-  double bytes = ByteSizeOfShapeWithSharding(shape, src_spec);
-  double cost = 0.0;
-  for (int dim : all_gather_dims) {
-    if (dim >= device_mesh_.num_dimensions()) {
-      return WithGspmdExpansion(
-          TryCollectivePermuteForResharding(shape, src_spec, dst_spec));
-    }
-    // The calibration payload is the local input to this gather.  Grow the
-    // local value only after pricing the current mesh axis; multiplying first
-    // passes the gathered output size and counts the group size twice.
-    cost += AllGatherCost(bytes, dim);
-    bytes *= device_mesh_.dim(dim);
-  }
-  return WithGspmdExpansion(cost);
+  return ReshardingCostMixedMeshShape(shape, src_spec, dst_spec);
 }
 }  // namespace spmd
 }  // namespace xla

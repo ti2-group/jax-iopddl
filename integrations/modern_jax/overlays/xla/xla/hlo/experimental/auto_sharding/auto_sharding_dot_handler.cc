@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/hlo/experimental/auto_sharding/auto_sharding_strategy.h"
 #include "xla/hlo/experimental/auto_sharding/auto_sharding_util.h"
 #include "xla/hlo/experimental/auto_sharding/cluster_environment.h"
+#include "xla/hlo/experimental/auto_sharding/decode_pricing.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -678,6 +679,8 @@ double PartitionedRooflineNanoseconds(const HloInstruction* instruction,
                                       double flops_per_second,
                                       double bytes_per_second,
                                       double launch_nanoseconds) {
+  if (auto measured = decode_pricing::Dot(*instruction, inputs))
+    return *measured;
   const bool is_dot = instruction->opcode() == HloOpcode::kDot;
   const PrimitiveType operand_dtype =
       instruction->operand(0)->shape().element_type();
@@ -1123,7 +1126,9 @@ void HandlerBase::AppendNewStrategy(const std::string& name,
           if (source == input_specs[i] || source.IsReplicatedOrSingleDevice() ||
               input_specs[i].IsReplicatedOrSingleDevice() ||
               source.NumTiles() != cluster_env_.NumDevices() ||
-              input_specs[i].NumTiles() != cluster_env_.NumDevices()) {
+              input_specs[i].NumTiles() != cluster_env_.NumDevices() ||
+              NumTileDimensions(source) != 1 ||
+              NumTileDimensions(input_specs[i]) != 1) {
             continue;
           }
           const double parent_local_bytes =
@@ -1645,13 +1650,12 @@ void DotHandler::GenerateDotShardingStrategiesFromOutputSharding(
     auto communication_cost_fn = [&](const HloSharding& output_sharding) {
       double memory_cost =
           ByteSizeOfShapeWithSharding(ins_->shape(), output_sharding);
-      double total_cost = 0;
+      std::vector<int64_t> axes;
       for (const auto& [_, mesh_dim_set] : reduction_dim_map) {
-        for (int mesh_dim : mesh_dim_set) {
-          total_cost += cluster_env_.AllReduceCost(memory_cost, mesh_dim);
-        }
+        axes.insert(axes.end(), mesh_dim_set.begin(), mesh_dim_set.end());
       }
-      return total_cost;
+      return cluster_env_.GroupCost(ClusterEnvironment::Collective::kReduce,
+                                    memory_cost, axes);
     };
 
     MaybeAppend(GenerateNameForDotSharding(output_dim_map,

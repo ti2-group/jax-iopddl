@@ -289,3 +289,20 @@ incumbents published by each cutoff. The distinct solver return is
 `result.returned`. Replay verifies the compiler's reconstructed graph before
 using an assignment. Both `Optimizer(solver="cp_sat").compile(...)` and
 `ShardingProblem.solve(solver="cp_sat")` use the same native solver path.
+
+### Solver objective reporting
+
+`Assignment.objective` and `SolverResult.objective` contain the raw integer
+score returned by the solver. XLA exports `objective_offset` alongside the
+graph and records it in each assignment. The offset is the sum of the
+integer-truncated constants added to communication costs so the solver can
+use nonnegative edge tables. These constants apply equally to every feasible
+assignment of a given graph.
+
+Use `reported_objective` to compare scores after subtracting that constant.
+`Plan.summary()` and `Plan.predicted_time` use the same reported score. The
+raw objective remains available for checkpoint and replay validation.
+A missing offset in an older export is represented by `None` and the
+reported value then uses the raw score. Measured execution time comes from
+benchmark samples or replay timings. Reporting does not apply any
+post-compilation corrections to the objective.

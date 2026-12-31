@@ -65,12 +65,8 @@ class ClusterEnvironment {
         VectorGreaterThanOneElementIndices(device_mesh.dimensions());
     GenerateCachedReplicaGroups();
 
-    // Essentially, we want to create a 1D mesh here such that the resharding
-    // costs between the original mesh and this 1D mesh are the least. This
-    // essentially means we create a 1D shape which stretches along the largest
-    // dimension of the original mesh. This will not however for asymmetric
-    // values of alpha and beta, I think.
-    // TODO(pratikf) Fix this for asymmetric alpha and beta values.
+    // Keep 1D strategies. This logical axis is only for layout enumeration.
+    // Use the physical participant group when pricing communication.
     auto original_device_mesh_shape = original_device_mesh.dimensions();
     auto max_dim_iterator = std::max_element(original_device_mesh_shape.begin(),
                                              original_device_mesh_shape.end());
@@ -137,6 +133,19 @@ class ClusterEnvironment {
     }
     return std::round(replicated_penalty);
   }
+
+  enum class Collective { kGather, kReduce, kScatter, kAllToAll };
+
+  // The axes belong to the physical mesh. A tensor dimension may span more
+  // than one axis. A group can also use only part of an axis.
+  double GroupCost(Collective kind, double local_input_bytes,
+                   absl::Span<const int64_t> axes,
+                   int64_t group_size = 0) const;
+  std::vector<int64_t> TensorAxes(const HloSharding& sharding,
+                                  absl::Span<const int64_t> dims) const;
+  double ReductionCost(const HloSharding& input, const HloSharding& output,
+                       absl::Span<const int64_t> reduced_dims,
+                       double local_output_bytes) const;
 
   double AllGatherCost(double num_bytes, int mesh_dim) const;
 
@@ -217,6 +226,8 @@ class ClusterEnvironment {
   std::vector<std::vector<std::vector<int64_t>>> cached_replica_groups_;
 
  private:
+  std::vector<int64_t> ParticipantAxes(const TileAssignment& tiles,
+                                       absl::Span<const int64_t> dims) const;
   double AllToAllCostUtil(double num_bytes, int mesh_dim,
                           int64_t num_devices) const;
 

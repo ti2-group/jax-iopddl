@@ -47,6 +47,7 @@ limitations under the License.
 #include "xla/hlo/experimental/auto_sharding/auto_sharding_util.h"
 #include "xla/hlo/experimental/auto_sharding/auto_sharding_wrapper.h"
 #include "xla/hlo/experimental/auto_sharding/cluster_environment.h"
+#include "xla/hlo/experimental/auto_sharding/decode_pricing.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -332,6 +333,32 @@ void AddGenericKernelCosts(const HloInstruction& instruction,
       default:
         break;
     }
+    if (!decode_pricing::Prices().empty()) {
+      if (auto fused = decode_pricing::MatrixPrice(
+              instruction, strategy.output_sharding, "fused")) {
+        // The integer dot retains its existing charge. Charge only the
+        // marginal time of emitting the scaled matrix in the same kernel.
+        const double rows = decode_pricing::Extent(instruction.shape(),
+                                                   strategy.output_sharding, 0);
+        const double cols = decode_pricing::Extent(instruction.shape(),
+                                                   strategy.output_sharding, 1);
+        const double int_bytes = rows * cols + cols + 4 * rows;
+        const double ops =
+            PositiveEnvironmentDouble("XLA_AUTO_SHARDING_INT8_OPS_PER_SECOND")
+                .value_or(*bandwidth);
+        const double base = launch + 1e9 * std::max(int_bytes / *bandwidth,
+                                                    2 * rows * cols / ops);
+        strategy.compute_cost += std::max(0.0, *fused - base);
+        continue;
+      }
+      if (!inputs.shardings.empty() && inputs.shardings[0]) {
+        if (auto cost =
+                decode_pricing::Explicit(instruction, *inputs.shardings[0])) {
+          strategy.compute_cost += *cost;
+          continue;
+        }
+      }
+    }
     const double bytes = output_bytes + std::accumulate(
         operand_bytes.begin(), operand_bytes.end(), 0.0);
     strategy.compute_cost += launch + 1e9 * bytes / *bandwidth;
@@ -414,7 +441,6 @@ ComputeSliceShardingAndCommunicationCostFromOperand(
   CHECK_OK(mesh_axes_or.status());
   const std::vector<int64_t>& mesh_axes = *mesh_axes_or;
 
-  std::vector<int64_t> mesh_dims_for_communication;
   std::vector<int64_t> tensor_dims;
   std::vector<std::vector<int64_t>> mesh_dims;
   int64_t mesh_axis_index = 0;
@@ -434,29 +460,22 @@ ComputeSliceShardingAndCommunicationCostFromOperand(
 
     tensor_dims.push_back(i);
     mesh_dims.push_back(mesh_dims_for_tensor_dim);
-    if (new_shape.dimensions(i) != old_shape.dimensions(i)) {
-      mesh_dims_for_communication.insert(mesh_dims_for_communication.end(),
-                                         mesh_dims_for_tensor_dim.begin(),
-                                         mesh_dims_for_tensor_dim.end());
-    }
   }
 
-  // When input_spec shards one or more or the sliced tensor dimensions, we
-  // might be required to perform some collective communication. In the worst
-  // case, the sliced output would be available on one machine, which we would
-  // need to then re-shard across the devices per result. We approximate the
-  // cost for this operation by adding up the ReduceScatter cost across the mesh
-  // dimensions that shard sliced tensor dimensions.
+  // Price the input payload once for the physical group spanned by the slice.
   const HloSharding& result =
       Tile(new_shape, tensor_dims, mesh_dims, device_mesh);
-  double num_bytes_to_transfer = ByteSizeOfShape(new_shape);
-  double communication_cost = 0;
-  for (size_t i = 0; i < mesh_dims_for_communication.size(); ++i) {
-    int64_t mesh_dim = mesh_dims_for_communication[i];
-    num_bytes_to_transfer /= device_mesh.dim(mesh_dim);
-    communication_cost +=
-        cluster_env.ReduceScatterCost(num_bytes_to_transfer, mesh_dim);
+  double input_bytes = ByteSizeOfShapeWithSharding(new_shape, result);
+  std::vector<int64_t> sliced;
+  for (int64_t dim : tensor_dims) {
+    if (new_shape.dimensions(dim) != old_shape.dimensions(dim)) {
+      sliced.push_back(dim);
+      input_bytes *= input_spec.dimension(dim);
+    }
   }
+  const double communication_cost = cluster_env.GroupCost(
+      ClusterEnvironment::Collective::kScatter, input_bytes,
+      cluster_env.TensorAxes(input_spec, sliced));
   return std::make_pair(result, communication_cost);
 }
 
@@ -1569,50 +1588,11 @@ BuildStrategyAndCost(
                   }
                 }
 
-                const auto& input_dim_to_mesh =
-                    cluster_env.GetTensorDimToMeshDimWrapper(
-                        ins->operand(0)->shape(), *propagated_reduce_input,
-                        /*consider_reverse_device_meshes=*/true,
-                        /*crash_at_error=*/false);
-                const auto& output_dim_to_mesh =
-                    cluster_env.GetTensorDimToMeshDimWrapper(
-                        shape, solver_sharding,
-                        /*consider_reverse_device_meshes=*/true,
-                        /*crash_at_error=*/false);
-                absl::flat_hash_set<int64_t> output_mesh_axes;
-                for (int64_t mesh_axis : output_dim_to_mesh) {
-                  if (mesh_axis >= 0) output_mesh_axes.insert(mesh_axis);
-                }
-                std::vector<int64_t> reduced_mesh_axes;
-                for (int64_t reduced_dimension : ins->dimensions()) {
-                  if (reduced_dimension >= 0 &&
-                      reduced_dimension < input_dim_to_mesh.size() &&
-                      input_dim_to_mesh[reduced_dimension] >= 0) {
-                    reduced_mesh_axes.push_back(
-                        input_dim_to_mesh[reduced_dimension]);
-                  }
-                }
-                double communication_cost = 0.0;
                 const double local_output_bytes =
                     ByteSizeOfShapeWithSharding(shape, solver_sharding);
-                double reduce_scatter_input_bytes = local_output_bytes;
-                for (int64_t mesh_axis : reduced_mesh_axes) {
-                  if (output_mesh_axes.contains(mesh_axis)) {
-                    reduce_scatter_input_bytes *=
-                        cluster_env.device_mesh_.dim(mesh_axis);
-                  }
-                }
-                for (int64_t mesh_axis : reduced_mesh_axes) {
-                  if (output_mesh_axes.contains(mesh_axis)) {
-                    communication_cost += cluster_env.ReduceScatterCost(
-                        reduce_scatter_input_bytes, mesh_axis);
-                    reduce_scatter_input_bytes /=
-                        cluster_env.device_mesh_.dim(mesh_axis);
-                  } else {
-                    communication_cost += cluster_env.AllReduceCost(
-                        local_output_bytes, mesh_axis);
-                  }
-                }
+                const double communication_cost = cluster_env.ReductionCost(
+                    *propagated_reduce_input, solver_sharding,
+                    ins->dimensions(), local_output_bytes);
                 group.AddStrategy(
                     ShardingStrategy(
                         {solver_sharding,

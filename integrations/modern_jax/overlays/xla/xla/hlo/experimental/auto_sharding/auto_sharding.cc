@@ -683,40 +683,12 @@ absl::StatusOr<std::unique_ptr<StrategyGroup>> FollowReduceStrategy(
     const StrategyGroup* src_strategy_group = strategy_map.at(operand).get();
     // Follows the strategy of the operand.
     strategy_group->following = src_strategy_group;
-    // Map operand dims to inst dim
-    // Example: f32[1,16]{1,0} reduce(f32[1,16,4096]{2,1,0} %param0,
-    //                               f32[] %param1), dimensions={2}
-    // op_dim_to_output_dim = [0, 1, -1]
-    std::vector<int64_t> op_dim_to_output_dim =
-        GetDimensionMapping(/*reduced_dimensions=*/ins->dimensions(),
-                            /*op_count*/ operand->shape().dimensions().size());
     CHECK_EQ(ins->dimensions().size() + output_shape.dimensions().size(),
              operand->shape().dimensions().size())
         << "Invalid kReduce: output size + reduced dimensions size != op count";
 
     for (const auto& src_strategy : src_strategy_group->GetStrategies()) {
       const HloSharding& input_sharding = src_strategy.output_sharding;
-      const auto& tensor_dim_to_mesh = cluster_env.GetTensorDimToMeshDimWrapper(
-          operand->shape(), input_sharding,
-          /* consider_reverse_device_meshes */ true,
-          /* crash_at_error */ crash_at_error);
-      if (tensor_dim_to_mesh.size() != operand->shape().dimensions().size()) {
-        return absl::InvalidArgumentError(
-            "Cannot generate tensor dim to mesh dim mapping");
-      }
-      std::vector<int64_t> all_reduce_dims;
-      for (int64_t op_dim = 0; op_dim < operand->shape().dimensions().size();
-           ++op_dim) {
-        int64_t mesh_dim = tensor_dim_to_mesh[op_dim];
-        // Replicates on this mesh dim.
-        if (mesh_dim == -1) {
-          continue;
-        }
-        if (op_dim_to_output_dim[op_dim] == -1) {
-          // Reduce on a split dim. Require an allreduce
-          all_reduce_dims.push_back(mesh_dim);
-        }
-      }
       std::unique_ptr<HloInstruction> operand_clone = operand->Clone();
       std::unique_ptr<HloInstruction> unit_clone = unit->Clone();
       // Creates a new reduce op with one output, which is easier to use
@@ -739,9 +711,8 @@ absl::StatusOr<std::unique_ptr<StrategyGroup>> FollowReduceStrategy(
       double compute_cost = 0, communication_cost = 0;
       double memory_cost =
           ByteSizeOfShapeWithSharding(output_shape, output_spec);
-      for (int64_t mesh_dim : all_reduce_dims) {
-        communication_cost += cluster_env.AllReduceCost(memory_cost, mesh_dim);
-      }
+      communication_cost = cluster_env.ReductionCost(
+          input_sharding, output_spec, ins->dimensions(), memory_cost);
       ReshardingCosts communication_resharding_costs;
       ReshardingCosts memory_resharding_costs;
       for (int64_t k = 0; k < ins->operand_count(); ++k) {
@@ -932,10 +903,10 @@ double ComputeCommunicationCost(const HloInstruction* ins,
           cluster_env.FlatMeshAllGatherCost(local_output_bytes);
       if (operand_shardings.shardings[0].has_value() &&
           !operand_shardings.shardings[0]->IsReplicated()) {
-        auto mesh_shape = cluster_env.device_mesh_.dimensions();
-        auto mesh_dim = std::distance(
-            mesh_shape.begin(),
-            std::max_element(mesh_shape.begin(), mesh_shape.end()));
+        const HloSharding& source = *operand_shardings.shardings[0];
+        std::vector<int64_t> dims(source.IsTiled() ? source.TiledDataRank()
+                                                   : 0);
+        std::iota(dims.begin(), dims.end(), 0);
         // As seen in the test
         // SpmdPartitioningTest.GatherPartitionedOnTrivialSliceDims (in file
         // third_party/tensorflow/compiler/xla/service/spmd/spmd_partitioner_test.cc),
@@ -945,8 +916,9 @@ double ComputeCommunicationCost(const HloInstruction* ins,
         // TODO(pratikf) Model gather communication costs in a more principled
         // and exhaustive manner.
         return output_all_gather +
-               cluster_env.AllReduceCost(ByteSizeOfShape(ins->shape()),
-                                         mesh_dim);
+               cluster_env.GroupCost(ClusterEnvironment::Collective::kReduce,
+                                     ByteSizeOfShape(ins->shape()),
+                                     cluster_env.TensorAxes(source, dims));
       }
       return output_all_gather;
     }
@@ -1087,11 +1059,13 @@ void AddReplicatedStrategy(
 // placeholder approximation and should be improved.
 double ComputeSortCommunicationCost(const int64_t sort_dim,
                                     const int64_t operand_sharded_dim,
-                                    const int64_t mesh_sharding_dim,
+                                    const HloSharding& output,
                                     const Shape& shape,
                                     const ClusterEnvironment& cluster_env) {
   if (sort_dim == operand_sharded_dim) {
-    return cluster_env.AllToAllCost(ByteSizeOfShape(shape), mesh_sharding_dim);
+    return cluster_env.GroupCost(ClusterEnvironment::Collective::kAllToAll,
+                                 ByteSizeOfShapeWithSharding(shape, output),
+                                 cluster_env.TensorAxes(output, {sort_dim}));
   }
   return 0;
 }
@@ -1157,14 +1131,14 @@ void EnumerateAll1DPartition(
         auto sort_ins = xla::DynCast<HloSortInstruction>(ins);
         CHECK(sort_ins);
         communication_cost = ComputeSortCommunicationCost(
-            sort_ins->sort_dimension(), i, j, shape, cluster_env);
+            sort_ins->sort_dimension(), i, output_spec, shape, cluster_env);
       } else if (IsTopKCustomCall(ins)) {
         // TODO(pratikf) Better model topk communication costs. Currently using
         // the cost model for sort (which, as noted above in the comments for
         // the function) is also an approximation.
         communication_cost = ComputeSortCommunicationCost(
-            ins->operand(0)->shape().dimensions().size() - 1, i, j, shape,
-            cluster_env);
+            ins->operand(0)->shape().dimensions().size() - 1, i, output_spec,
+            shape, cluster_env);
       }
       strategy_group.AddStrategy(
           ShardingStrategy({output_spec, compute_cost, communication_cost,
@@ -1305,7 +1279,7 @@ void BuildStrategyAndCostForOpWithSharding(
   if (sort_or_topk_dim != -1) {
     if (auto index = GetIndex(tensor_dims, sort_or_topk_dim); index != -1) {
       communication_cost = ComputeSortCommunicationCost(
-          sort_or_topk_dim, sort_or_topk_dim, index, shape, cluster_env);
+          sort_or_topk_dim, sort_or_topk_dim, output_spec, shape, cluster_env);
     }
   }
 
@@ -2128,8 +2102,18 @@ CreateAutoShardingSolverRequestAndCallSolver(
       "XLA_AUTO_SHARDING_REMATERIALIZATION_COST_NS_PER_BYTE", 0.0);
   int64_t fusion_discounted_nodes = 0;
   int64_t rematerialization_discounted_nodes = 0;
+  // Report the constant added for nonnegative edge tables separately.
+  // Truncate per edge just as ConvertCost does. Never alter the request.
+  int64_t normalization_ns = 0;
   for (const auto& [edge, edge_cost] : cost_graph.edge_costs_) {
-    const auto normalized_edge_cost = Normalize(edge_cost);
+    double shift;
+    const auto normalized_edge_cost = Normalize(edge_cost, &shift);
+    const double scaled = shift * resharding_cost_scale;
+    if (scaled >= static_cast<double>(std::numeric_limits<int64_t>::max() -
+                                      normalization_ns)) {
+      return absl::OutOfRangeError("Normalization offset exceeds int64");
+    }
+    normalization_ns += static_cast<int64_t>(scaled);
     AutoShardingSolverRequest_Pair raw_edge;
     raw_edge.set_first(edge.first);
     raw_edge.set_second(edge.second);
@@ -2469,6 +2453,12 @@ CreateAutoShardingSolverRequestAndCallSolver(
     // The replay hook checks the digest of the complete tied graph before
     // accepting the assignment. Apply its saved pairs in original order.
     TF_RETURN_IF_ERROR(ApplyCrosscuts(path, request, /*check_original=*/false));
+  }
+  if (const char* path = std::getenv("XLA_IOPDDL_NORMALIZATION_OUT")) {
+    std::ofstream output(path);
+    output << normalization_ns << "\n";
+    output.close();
+    if (!output) return absl::InternalError("Cannot write normalization offset");
   }
   const auto converted_problem = ConvertToProblem(request);
   const char* backend_env = std::getenv("XLA_AUTO_SHARDING_SOLVER");
