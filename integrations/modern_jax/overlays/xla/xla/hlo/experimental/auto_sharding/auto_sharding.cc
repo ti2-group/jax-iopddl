@@ -2909,6 +2909,33 @@ void SetHloSharding(
   }
 }
 
+// A no-op reshape is not a durable per-use layout constraint. In particular,
+// importing the shared activation back into Shardy can fold that reshape
+// and substitute another consumer's layout. Preserve the K partition at
+// the use, before SPMD chooses between a contraction and a weight gather.
+bool NeedsSharedContractionConstraint(const HloInstruction* dot,
+                                      const InputShardings& input) {
+  if (dot->opcode() != HloOpcode::kDot || input.shardings.size() != 2 ||
+      !input.shardings[0] || !input.shardings[1] ||
+      !absl::StrContains(input.name, "|allreduce"))
+    return false;
+  const auto* lhs = dot->operand(0);
+  const auto& d = dot->dot_dimension_numbers();
+  if (lhs->shape().dimensions().size() != 3 ||
+      dot->operand(1)->shape().dimensions().size() != 2 ||
+      d.lhs_batch_dimensions_size() != 0 ||
+      d.lhs_contracting_dimensions_size() != 1)
+    return false;
+  const auto& left = *input.shardings[0];
+  const auto& right = *input.shardings[1];
+  if (!left.IsTiled() || !right.IsTiled()) return false;
+  const int64_t k = left.dimension(d.lhs_contracting_dimensions(0));
+  return k > 1 && right.dimension(d.rhs_contracting_dimensions(0)) == k &&
+         absl::c_any_of(lhs->users(), [dot](const HloInstruction* user) {
+           return user != dot && user->opcode() == HloOpcode::kDot;
+         });
+}
+
 absl::Status InsertReshardReshapes(
     const HloInstructionSequence& sequence,
     const absl::flat_hash_set<const HloInstruction*>& instructions_to_shard,
@@ -2927,6 +2954,22 @@ absl::Status InsertReshardReshapes(
   const bool preserve_contraction_operands =
       NonnegativeEnvironmentDouble(
           "XLA_AUTO_SHARDING_PIN_CONTRACTION_INPUTS", 0.0) > 0;
+
+  // Snapshot fanout before rewriting any dot operands. Otherwise the last
+  // consumer could be missed after its siblings have been rewritten.
+  absl::flat_hash_set<const HloInstruction*> shared_contractions;
+  if (NonnegativeEnvironmentDouble(
+          "XLA_AUTO_SHARDING_PRESERVE_SHARED_K", 0.0) > 0) {
+    for (const HloInstruction* inst : instructions) {
+      if (inst->opcode() != HloOpcode::kDot ||
+          !instructions_to_shard.contains(inst) || !strategy_map.contains(inst))
+        continue;
+      if (NeedsSharedContractionConstraint(
+              inst, GetInputShardings(inst, strategy_map, cost_graph, s_val))) {
+        shared_contractions.insert(inst);
+      }
+    }
+  }
 
   for (HloInstruction* inst : instructions) {
     if (!instructions_to_shard.contains(inst) ||
@@ -2978,7 +3021,8 @@ absl::Status InsertReshardReshapes(
       const InputShardings& input_shardings =
           GetInputShardings(inst, strategy_map, cost_graph, s_val);
       const bool pin_dot =
-          preserve_contraction_operands && inst->opcode() == HloOpcode::kDot &&
+          (preserve_contraction_operands || shared_contractions.contains(inst)) &&
+          inst->opcode() == HloOpcode::kDot &&
           absl::StrContains(input_shardings.name, "|allreduce") &&
           input_shardings.shardings.size() == 2 &&
           input_shardings.shardings[0].has_value() &&
