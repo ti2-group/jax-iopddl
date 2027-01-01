@@ -2019,6 +2019,92 @@ std::unique_ptr<StrategyGroup> CreateReshapeStrategies(
 }
 
 
+// A shared activation may retain its batch/sequence partition through
+// propagation. When K and N are both partitioned, losing the host K split
+// gathers only the local N slice. Use a separate empirical rate for a
+// replicated producer: its downstream consumers can still retain the split.
+void PriceMixedProjectionGathers(
+    const HloInstructionSequence& sequence, const StrategyMap& strategies,
+    const absl::flat_hash_map<const HloInstruction*, int64_t>& counts,
+    const ClusterEnvironment& env, CostGraph& graph) {
+  const double conflict = NonnegativeEnvironmentDouble(
+      "XLA_AUTO_SHARDING_MIXED_K_HOST_NS_PER_BYTE", 0.0);
+  const double replicated = NonnegativeEnvironmentDouble(
+      "XLA_AUTO_SHARDING_MIXED_K_REPLICATED_NS_PER_BYTE", 0.0);
+  if ((!conflict && !replicated) || !env.IsDeviceMesh2D()) return;
+  const double scale = NonnegativeEnvironmentDouble(
+      "XLA_AUTO_SHARDING_RESHARDING_COST_SCALE", 1.0);
+  if (!scale) return;
+  const auto hosts = env.device_mesh_.dim(0);
+  const auto local = env.device_mesh_.dim(1);
+  if (hosts <= 1 || local <= 1) return;
+  for (const HloInstruction* dot : sequence.instructions()) {
+    if (dot->opcode() != HloOpcode::kDot || !strategies.contains(dot) ||
+        !counts.contains(dot))
+      continue;
+    const auto* lhs = dot->operand(0);
+    const auto& weight = dot->operand(1)->shape();
+    const auto& dims = dot->dot_dimension_numbers();
+    if (lhs->shape().dimensions().size() != 3 ||
+        weight.dimensions().size() != 2 || weight.element_type() != BF16 ||
+        dims.lhs_batch_dimensions_size() != 0 ||
+        dims.lhs_contracting_dimensions_size() != 1 ||
+        dims.lhs_contracting_dimensions(0) != 2 || !strategies.contains(lhs))
+      continue;
+
+    // Apply this only to a projection sharing its input with a narrower
+    // projection on the same K. Count multiple consumers just once.
+    const int k = dims.rhs_contracting_dimensions(0);
+    bool shared = false;
+    for (const auto* other : lhs->users()) {
+      if (other->opcode() != HloOpcode::kDot || other->operand(0) != lhs ||
+          other->operand(1)->shape().dimensions().size() != 2)
+        continue;
+      const auto& d = other->dot_dimension_numbers();
+      if (d.lhs_batch_dimensions_size() == 0 &&
+          d.lhs_contracting_dimensions_size() == 1 &&
+          d.lhs_contracting_dimensions(0) == 2 &&
+          other->operand(1)->shape().dimensions(
+              1 - d.rhs_contracting_dimensions(0)) < weight.dimensions(1 - k)) {
+        shared = true;
+        break;
+      }
+    }
+    if (!shared) continue;
+    const auto& src = *strategies.at(lhs);
+    const auto& dst = *strategies.at(dot);
+    if (src.is_tuple || dst.is_tuple || src.node_idx == dst.node_idx) continue;
+    EdgeReshardingCostMatrix cost(src.GetStrategies().size(),
+                                  dst.GetStrategies().size());
+    bool active = false;
+    for (size_t j = 0; j < dst.GetStrategies().size(); ++j) {
+      const auto& input = dst.GetInputShardingsForStrategy(j).shardings;
+      if (input.size() != 2 || !input[0] || !input[1] || !input[0]->IsTiled() ||
+          !input[1]->IsTiled() || input[0]->dimension(2) != hosts ||
+          input[1]->dimension(k) != hosts ||
+          input[1]->dimension(1 - k) != local ||
+          env.TensorAxes(*input[1], {k}) != std::vector<int64_t>{0})
+        continue;
+      for (size_t i = 0; i < src.GetStrategies().size(); ++i) {
+        const auto& actual = src.GetStrategies()[i].output_sharding;
+        double rate = 0;
+        if (actual.IsReplicated()) {
+          rate = replicated;
+        } else if (actual.IsTiled()) {
+          const auto axes = env.TensorAxes(actual, {0, 1});
+          if (absl::c_find(axes, 0) != axes.end()) rate = conflict;
+        }
+        if (!rate) continue;
+        cost(i, j).communication_cost =
+            rate * (ShapeUtil::ByteSizeOf(weight) / local) * counts.at(dot) /
+            scale;
+        active = true;
+      }
+    }
+    if (active) graph.AddEdgeCost(src.node_idx, dst.node_idx, cost);
+  }
+}
+
 // A wide projection and its low-rank adapter share an activation. When
 // propagation keeps the adapter's full non-contracting tiling, the wide
 // projection can lose its K split and gather its weight. Neither dot alone
@@ -4567,6 +4653,9 @@ absl::StatusOr<bool> AutoShardingImplementation::RunAutoSharding(
 
     // ----- Build cost graph and merge unimportant nodes -----
     spmd::CostGraph cost_graph(strategy_groups, associative_dot_pairs);
+    spmd::PriceMixedProjectionGathers(sequence, strategy_map,
+                                     instruction_execution_counts, cluster_env,
+                                     cost_graph);
     spmd::PriceSharedProjectionGathers(sequence, strategy_map,
                                       instruction_execution_counts, cluster_env,
                                       cost_graph);
