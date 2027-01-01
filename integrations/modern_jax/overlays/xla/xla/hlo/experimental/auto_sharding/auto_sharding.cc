@@ -2019,6 +2019,87 @@ std::unique_ptr<StrategyGroup> CreateReshapeStrategies(
 }
 
 
+// A wide projection and its low-rank adapter share an activation. When
+// propagation keeps the adapter's full non-contracting tiling, the wide
+// projection can lose its K split and gather its weight. Neither dot alone
+// determines this cost. Charge one edge per projection before simplification.
+void PriceSharedProjectionGathers(
+    const HloInstructionSequence& sequence, const StrategyMap& strategies,
+    const absl::flat_hash_map<const HloInstruction*, int64_t>& counts,
+    const ClusterEnvironment& env, CostGraph& graph) {
+  const double flat = NonnegativeEnvironmentDouble(
+      "XLA_AUTO_SHARDING_SHARED_K_FLAT_NS_PER_BYTE", 0.0);
+  const double hosts = NonnegativeEnvironmentDouble(
+      "XLA_AUTO_SHARDING_SHARED_K_HOST_NS_PER_BYTE", 0.0);
+  const double scale = NonnegativeEnvironmentDouble(
+      "XLA_AUTO_SHARDING_RESHARDING_COST_SCALE", 1.0);
+  if ((!flat && !hosts) || !scale || !env.IsDeviceMesh2D()) return;
+
+  // Return the contracting weight dimension for an unbatched [B,M,K] dot.
+  auto projection = [](const HloInstruction* op) -> int {
+    if (op->opcode() != HloOpcode::kDot ||
+        op->operand(0)->shape().dimensions().size() != 3 ||
+        op->operand(1)->shape().dimensions().size() != 2) return -1;
+    const auto& d = op->dot_dimension_numbers();
+    if (d.lhs_batch_dimensions_size() || d.lhs_contracting_dimensions_size() != 1 ||
+        d.lhs_contracting_dimensions(0) != 2) return -1;
+    return d.rhs_contracting_dimensions(0);
+  };
+  for (const HloInstruction* dot : sequence.instructions()) {
+    const int k = projection(dot);
+    if (k < 0 || !strategies.contains(dot) || !counts.contains(dot)) continue;
+    const Shape& weight = dot->operand(1)->shape();
+    const int64_t width = weight.dimensions(1 - k);
+    if (weight.dimensions(k) <= width) continue;
+    const HloInstruction* adapter = nullptr;
+    for (const HloInstruction* other : dot->operand(0)->users()) {
+      const int j = projection(other);
+      if (j < 0 || other->operand(0) != dot->operand(0) ||
+          other->operand(1)->shape().dimensions(1 - j) >= width ||
+          !strategies.contains(other)) continue;
+      if (adapter != nullptr) {
+        adapter = nullptr;  // Ambiguous fanout is outside the calibration.
+        break;
+      }
+      adapter = other;
+    }
+    if (!adapter) continue;
+    const StrategyGroup& a = *strategies.at(dot);
+    const StrategyGroup& b = *strategies.at(adapter);
+    if (a.is_tuple || b.is_tuple || a.node_idx == b.node_idx) continue;
+    EdgeReshardingCostMatrix cost(a.GetStrategies().size(), b.GetStrategies().size());
+    bool active = false;
+    for (size_t i = 0; i < a.GetStrategies().size(); ++i) {
+      const auto& input = a.GetInputShardingsForStrategy(i).shardings;
+      if (input.size() != 2 || !input[0] || !input[1] ||
+          !input[0]->IsTiled() || !input[1]->IsTiled() ||
+          input[1]->dimension(1 - k) != 1) continue;
+      const int64_t parts = input[1]->dimension(k);
+      if (parts <= 1 || input[0]->dimension(2) != parts ||
+          input[0]->NumTiles() != env.NumDevices()) continue;
+      double rate = flat;
+      if (parts != env.NumDevices()) {
+        if (env.TensorAxes(*input[1], {k}) != std::vector<int64_t>{0}) continue;
+        rate = hosts;
+      }
+      if (!rate) continue;
+      for (size_t j = 0; j < b.GetStrategies().size(); ++j) {
+        const auto& peer = b.GetInputShardingsForStrategy(j).shardings;
+        if (peer.size() != 2 || !peer[0] || !peer[1] ||
+            !peer[1]->IsReplicated() || !peer[0]->IsTiled() ||
+            peer[0]->dimension(2) != 1 ||
+            peer[0]->NumTiles() != env.NumDevices()) continue;
+        // The fit is in ns per gathered output byte, including all peers.
+        // The common edge scale is applied later by the solver exporter.
+        cost(i, j).communication_cost =
+            rate * ShapeUtil::ByteSizeOf(weight) * counts.at(dot) / scale;
+        active = true;
+      }
+    }
+    if (active) graph.AddEdgeCost(a.node_idx, b.node_idx, cost);
+  }
+}
+
 // ReshardTensor inserts a same-shape replicated reshape on a dot input.
 // StableHLO's HLO-import canonicalizer removes that no-op and merges its
 // sharding attribute into the original reshape. For a single-use reshape,
@@ -4486,6 +4567,9 @@ absl::StatusOr<bool> AutoShardingImplementation::RunAutoSharding(
 
     // ----- Build cost graph and merge unimportant nodes -----
     spmd::CostGraph cost_graph(strategy_groups, associative_dot_pairs);
+    spmd::PriceSharedProjectionGathers(sequence, strategy_map,
+                                      instruction_execution_counts, cluster_env,
+                                      cost_graph);
     cost_graph.Simplify(option_.simplify_graph);
 
     // ----- Call the ILP Solver -----
