@@ -2910,11 +2910,14 @@ void SetHloSharding(
 }
 
 // A no-op reshape is not a durable per-use layout constraint. In particular,
-// importing the shared activation back into Shardy can fold that reshape
+// importing a shared operand back into Shardy can fold that reshape
 // and substitute another consumer's layout. Preserve the K partition at
 // the use, before SPMD chooses between a contraction and a weight gather.
-bool NeedsSharedContractionConstraint(const HloInstruction* dot,
-                                      const InputShardings& input) {
+bool NeedsSharedContractionConstraint(
+    const HloInstruction* dot, const StrategyMap& strategy_map,
+    const CostGraph& cost_graph, absl::Span<const NodeStrategyIdx> s_val) {
+  const InputShardings& input =
+      GetInputShardings(dot, strategy_map, cost_graph, s_val);
   if (dot->opcode() != HloOpcode::kDot || input.shardings.size() != 2 ||
       !input.shardings[0] || !input.shardings[1] ||
       !absl::StrContains(input.name, "|allreduce"))
@@ -2930,10 +2933,30 @@ bool NeedsSharedContractionConstraint(const HloInstruction* dot,
   const auto& right = *input.shardings[1];
   if (!left.IsTiled() || !right.IsTiled()) return false;
   const int64_t k = left.dimension(d.lhs_contracting_dimensions(0));
-  return k > 1 && right.dimension(d.rhs_contracting_dimensions(0)) == k &&
-         absl::c_any_of(lhs->users(), [dot](const HloInstruction* user) {
-           return user != dot && user->opcode() == HloOpcode::kDot;
-         });
+  if (k <= 1 || right.dimension(d.rhs_contracting_dimensions(0)) != k)
+    return false;
+  if (absl::c_any_of(lhs->users(), [dot](const HloInstruction* user) {
+        return user != dot && user->opcode() == HloOpcode::kDot;
+      }))
+    return true;
+
+  // Forward and backward projections can share a transposed weight but
+  // contract different axes. Preserve the split at this use even when the
+  // producer already has its requested layout: the other use's identity
+  // reshape can fold into that producer during the Shardy round trip.
+  const HloInstruction* rhs = dot->operand(1);
+  for (const HloInstruction* user : rhs->users()) {
+    if (user == dot || user->opcode() != HloOpcode::kDot ||
+        !strategy_map.contains(user))
+      continue;
+    const auto& other = GetInputShardings(user, strategy_map, cost_graph, s_val);
+    for (int i = 0; i < other.shardings.size(); ++i) {
+      if (user->operand(i) == rhs && other.shardings[i] &&
+          *other.shardings[i] != right)
+        return true;
+    }
+  }
+  return false;
 }
 
 absl::Status InsertReshardReshapes(
@@ -2964,8 +2987,7 @@ absl::Status InsertReshardReshapes(
       if (inst->opcode() != HloOpcode::kDot ||
           !instructions_to_shard.contains(inst) || !strategy_map.contains(inst))
         continue;
-      if (NeedsSharedContractionConstraint(
-              inst, GetInputShardings(inst, strategy_map, cost_graph, s_val))) {
+      if (NeedsSharedContractionConstraint(inst, strategy_map, cost_graph, s_val)) {
         shared_contractions.insert(inst);
       }
     }

@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 
-def compile_projection(profile, enabled, directory):
+def compile_projection(profile, enabled, directory, shared_weight):
     import jax
     import jax.numpy as jnp
     from jax._src.lib import _jax
@@ -18,9 +18,16 @@ def compile_projection(profile, enabled, directory):
     def project(x, weight, adapter):
         return x @ weight.T, x @ adapter
 
+    def vocab(x, weight, grad):
+        table = weight.T
+        return x @ table, jax.lax.dot_general(grad, table, (((2,), (1,)), ((), ())))
+
+    if shared_weight:
+        project = vocab
     args = [
         jax.ShapeDtypeStruct(s, jnp.bfloat16)
-        for s in [(2, 128, 512), (4096, 512), (512, 16)]
+        for s in [(2, 128, 512), (4096, 512),
+                  (2, 128, 4096) if shared_weight else (512, 16)]
     ]
     config = CostModel.load(profile).profile
     prices = config["compiler_prices"]
@@ -40,15 +47,30 @@ def compile_projection(profile, enabled, directory):
     def index(node, tiles):
         return next(i for i, s in enumerate(ref["strategy_names"][node]) if tiles in s)
 
-    # The adapter wants the activation tiled by batch and sequence. The
-    # large projection requires a distinct use tiled by sequence and K.
-    wide = next(
-        i for i, s in enumerate(ref["strategy_input_shardings"][3])
-        if "allreduce" in s and "[1,4,2]" in s and "[2,1,4]" in s
-    )
-    weight = index(0, "[1,8]")
-    x = (weight, weight, index(2, "[2,4,1]"), wide, 0,
-         index(5, "[2,4,1]"), index(6, "[1,4,1,2]"), index(7, "[2,4,1]"))
+    if shared_weight:
+        # The forward dot splits the hidden axis, the backward dot splits
+        # vocabulary. Both consume the same transpose, as in SFT seed 2.
+        def reduction(node, lhs, rhs):
+            for i, desc in enumerate(ref["strategy_input_shardings"][node]):
+                left, sep, right = desc.partition("src=1:")
+                if sep and "allreduce" in left and lhs in left and rhs in right:
+                    return i
+            raise AssertionError(f"Missing contraction for {node}, {lhs}, {rhs}")
+
+        x = (index(0, "[4,1,2]"), index(1, "[1,4,2]"), 0,
+             reduction(3, "[1,1,4,2]", "[4,1,2]"), index(4, "[2,1,4]"),
+             reduction(5, "[2,1,4]", "[1,4,2]"),
+             index(6, "replicated"), index(7, "[2,1,1,4]"))
+    else:
+        # The adapter wants the activation tiled by batch and sequence. The
+        # large projection requires a distinct use tiled by sequence and K.
+        wide = next(
+            i for i, s in enumerate(ref["strategy_input_shardings"][3])
+            if "allreduce" in s and "[1,4,2]" in s and "[2,1,4]" in s
+        )
+        weight = index(0, "[1,8]")
+        x = (weight, weight, index(2, "[2,4,1]"), wide, 0,
+             index(5, "[2,4,1]"), index(6, "[1,4,1,2]"), index(7, "[2,4,1]"))
     plan = Assignment(x, graph_digest(exported.graph),
                       *validate_assignment(doc["problem"], x), exported.mesh,
                       exported.crosscuts, exported.objective_offset)
@@ -74,7 +96,7 @@ def compile_projection(profile, enabled, directory):
     raise AssertionError("Expected an offline replay")
 
 
-def verify(profile):
+def verify(profile, shared_weight):
     # XLA parses dump flags once per process.
     with tempfile.TemporaryDirectory() as root:
         dumps = []
@@ -85,12 +107,19 @@ def verify(profile):
             env = dict(os.environ, JAX_PLATFORMS="cpu",
                        XLA_FLAGS=f"--xla_dump_to={path} --xla_dump_hlo_as_text")
             subprocess.run([sys.executable, "-B", __file__, profile,
-                            str(enabled), str(path)], env=env, check=True)
+                            str(enabled), str(path), str(int(shared_weight))], env=env, check=True)
             assignments.append(json.loads((path / "assignment.json").read_bytes()))
             (hlo,) = path.glob("*after_spmd_partitioner.txt")
             dumps.append(hlo.read_text())
         assert assignments[0] == assignments[1]
         old, fixed = dumps
+        if shared_weight:
+            full = "bf16[512,4096]{0,1} all-gather("
+            assert full in old and full not in fixed
+            assert "bf16[2,128,4096]{2,1,0} all-reduce(" in fixed
+            assert "bf16[1,128,512]{2,1,0} all-reduce(" in fixed
+            print("Verified identical assignment and both shared-weight reductions")
+            return
         full = "bf16[512,4096]{1,0} all-gather("
         assert full in old and full not in fixed
         assert "bf16[2,32,4096]{2,1,0} all-reduce(" in fixed
@@ -101,6 +130,7 @@ def verify(profile):
 
 if __name__ == "__main__":
     if len(sys.argv) == 2:
-        verify(sys.argv[1])
+        for shared_weight in (False, True):
+            verify(sys.argv[1], shared_weight)
     else:
-        compile_projection(sys.argv[1], int(sys.argv[2]), Path(sys.argv[3]))
+        compile_projection(sys.argv[1], int(sys.argv[2]), Path(sys.argv[3]), bool(int(sys.argv[4])))
