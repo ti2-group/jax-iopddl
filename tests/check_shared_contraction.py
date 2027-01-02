@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 
-def compile_projection(profile, enabled, directory, shared_weight):
+def compile_projection(profile, enabled, directory, case):
     import jax
     import jax.numpy as jnp
     from jax._src.lib import _jax
@@ -22,12 +22,12 @@ def compile_projection(profile, enabled, directory, shared_weight):
         table = weight.T
         return x @ table, jax.lax.dot_general(grad, table, (((2,), (1,)), ((), ())))
 
-    if shared_weight:
+    if case != "activation":
         project = vocab
     args = [
         jax.ShapeDtypeStruct(s, jnp.bfloat16)
         for s in [(2, 128, 512), (4096, 512),
-                  (2, 128, 4096) if shared_weight else (512, 16)]
+                  (2, 128, 4096) if case != "activation" else (512, 16)]
     ]
     config = CostModel.load(profile).profile
     prices = config["compiler_prices"]
@@ -47,7 +47,7 @@ def compile_projection(profile, enabled, directory, shared_weight):
     def index(node, tiles):
         return next(i for i, s in enumerate(ref["strategy_names"][node]) if tiles in s)
 
-    if shared_weight:
+    if case != "activation":
         # The forward dot splits the hidden axis, the backward dot splits
         # vocabulary. Both consume the same transpose, as in SFT seed 2.
         def reduction(node, lhs, rhs):
@@ -57,10 +57,17 @@ def compile_projection(profile, enabled, directory, shared_weight):
                     return i
             raise AssertionError(f"Missing contraction for {node}, {lhs}, {rhs}")
 
-        x = (index(0, "[4,1,2]"), index(1, "[1,4,2]"), 0,
-             reduction(3, "[1,1,4,2]", "[4,1,2]"), index(4, "[2,1,4]"),
-             reduction(5, "[2,1,4]", "[1,4,2]"),
-             index(6, "replicated"), index(7, "[2,1,1,4]"))
+        backward = reduction(5, "[2,1,4]", "[1,4,2]")
+        if case == "replicated":
+            # Seed 6 already owns the full forward table. The constraint
+            # on its backward use must not introduce a gather for forward.
+            x = (index(0, "replicated"), index(1, "replicated"), 0,
+                 index(3, "[2,4,1]"), index(4, "[2,4,1]"), backward,
+                 index(6, "[2,4,1]"), index(7, "[2,1,1,4]"))
+        else:
+            x = (index(0, "[4,1,2]"), index(1, "[1,4,2]"), 0,
+                 reduction(3, "[1,1,4,2]", "[4,1,2]"), index(4, "[2,1,4]"),
+                 backward, index(6, "replicated"), index(7, "[2,1,1,4]"))
     else:
         # The adapter wants the activation tiled by batch and sequence. The
         # large projection requires a distinct use tiled by sequence and K.
@@ -96,7 +103,7 @@ def compile_projection(profile, enabled, directory, shared_weight):
     raise AssertionError("Expected an offline replay")
 
 
-def verify(profile, shared_weight):
+def verify(profile, case):
     # XLA parses dump flags once per process.
     with tempfile.TemporaryDirectory() as root:
         dumps = []
@@ -107,18 +114,20 @@ def verify(profile, shared_weight):
             env = dict(os.environ, JAX_PLATFORMS="cpu",
                        XLA_FLAGS=f"--xla_dump_to={path} --xla_dump_hlo_as_text")
             subprocess.run([sys.executable, "-B", __file__, profile,
-                            str(enabled), str(path), str(int(shared_weight))], env=env, check=True)
+                            str(enabled), str(path), case], env=env, check=True)
             assignments.append(json.loads((path / "assignment.json").read_bytes()))
             (hlo,) = path.glob("*after_spmd_partitioner.txt")
             dumps.append(hlo.read_text())
         assert assignments[0] == assignments[1]
         old, fixed = dumps
-        if shared_weight:
+        if case != "activation":
             full = "bf16[512,4096]{0,1} all-gather("
-            assert full in old and full not in fixed
-            assert "bf16[2,128,4096]{2,1,0} all-reduce(" in fixed
+            assert full not in fixed
+            if case == "weight":
+                assert full in old
+                assert "bf16[2,128,4096]{2,1,0} all-reduce(" in fixed
             assert "bf16[1,128,512]{2,1,0} all-reduce(" in fixed
-            print("Verified identical assignment and both shared-weight reductions")
+            print(f"Verified identical assignment and expected layouts ({case})")
             return
         full = "bf16[512,4096]{1,0} all-gather("
         assert full in old and full not in fixed
@@ -130,7 +139,7 @@ def verify(profile, shared_weight):
 
 if __name__ == "__main__":
     if len(sys.argv) == 2:
-        for shared_weight in (False, True):
-            verify(sys.argv[1], shared_weight)
+        for case in ("activation", "weight", "replicated"):
+            verify(sys.argv[1], case)
     else:
-        compile_projection(sys.argv[1], int(sys.argv[2]), Path(sys.argv[3]), bool(int(sys.argv[4])))
+        compile_projection(sys.argv[1], int(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])

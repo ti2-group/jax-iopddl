@@ -3078,7 +3078,11 @@ absl::Status InsertReshardReshapes(
               inst, 0, *input_shardings.shardings[0], device_mesh,
               resharding_cache));
         }
-        if (input_shardings.shardings[1].has_value()) {
+        // The per-use constraint below already specifies the required
+        // layout. An extra identity reshape on a shared matrix can fold
+        // into the producer, forcing its other users to gather it again.
+        if (input_shardings.shardings[1].has_value() &&
+            !(pin_dot && rhs->user_count() > 1)) {
           TF_RETURN_IF_ERROR(FixMixedMeshShapeResharding(
               inst, 1, *input_shardings.shardings[1], device_mesh,
               resharding_cache));
